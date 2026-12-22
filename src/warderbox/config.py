@@ -57,6 +57,11 @@ def _make_checker(match: dict[str, Any]):
                 return False
         return True
 
+    # The policy fingerprint records what the rule matches, not its closure.
+    check._warderbox_rule_spec = {
+        "tool": tool_pattern, "tool_in": tool_in,
+        "args_contain": args_contain, "args_regex": args_regex,
+    }
     return check
 
 

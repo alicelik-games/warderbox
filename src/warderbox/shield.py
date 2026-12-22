@@ -10,7 +10,7 @@ import threading
 import time
 import warnings
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import Any
 
@@ -23,6 +23,7 @@ from warderbox.circuitbreaker import CircuitBreaker
 from warderbox.config import parse_config
 from warderbox.estimator import CostEstimator
 from warderbox.fallback import FallbackManager
+from warderbox.fingerprint import describe_policy, policy_hash, policy_text
 from warderbox.guards import Block, CallContext, Guard, default_guards
 from warderbox.idempotency import IdempotencyGuard
 from warderbox.logger import ActionLogger
@@ -114,6 +115,36 @@ def _config_audit_key(config: dict[str, Any]) -> str | None:
     return value
 
 
+_POLICY_HASH_LEN = len("sha256:") + 64
+
+
+def _approved_hashes(value: Iterable[str] | None) -> frozenset[str] | None:
+    """Pinned policy fingerprints. A typo must not silently approve nothing
+    (or, worse, be read as "no pin"), so the format is checked here."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    hashes = frozenset(value)
+    if not hashes:
+        raise ValueError(
+            "approved_policy_hashes is empty: every call would be blocked. "
+            "Pass the hashes from policy_fingerprint(), or None for no pin."
+        )
+    for item in hashes:
+        if not (
+            isinstance(item, str)
+            and len(item) == _POLICY_HASH_LEN
+            and item.startswith("sha256:")
+            and all(c in "0123456789abcdef" for c in item[7:])
+        ):
+            raise ValueError(
+                f"approved_policy_hashes: {item!r} is not a policy fingerprint "
+                f"(expected 'sha256:' and 64 hex digits)"
+            )
+    return hashes
+
+
 def _config_flag(config: dict[str, Any], name: str) -> bool:
     value = config.get(name, False)
     if not isinstance(value, bool):
@@ -156,6 +187,7 @@ class WarderBox:
         namespace: str = "default",
         audit_key: str | bytes | None = None,
         require_audit_key: bool = False,
+        approved_policy_hashes: Iterable[str] | None = None,
     ) -> None:
         # Keyless audit logs remain the backwards-compatible default. Opt in
         # to the stronger mode explicitly: require_audit_key=True raises if no
@@ -167,6 +199,11 @@ class WarderBox:
                 "WARDERBOX_AUDIT_KEY (or opt out with require_audit_key=False)."
             )
         self._mode = Mode(mode)
+        # With a pin, calls under any other policy fingerprint are blocked.
+        self._approved_policy_hashes = _approved_hashes(approved_policy_hashes)
+        self._tool_policies: dict[str, dict[str, Any]] = {}
+        self._policy_lock = threading.Lock()
+        self._last_policy_hash: str | None = None
         self._agent_name = agent_name
         self._auto_snapshot = auto_snapshot
         self._on_block = on_block
@@ -244,6 +281,7 @@ class WarderBox:
             namespace=config.get("namespace", "default"),
             audit_key=_config_audit_key(config),
             require_audit_key=_config_flag(config, "require_audit_key"),
+            approved_policy_hashes=config.get("approved_policy_hashes"),
         )
         for rule in parsed["extra_rules"]:
             instance._rules.add_rule(rule)
@@ -394,6 +432,9 @@ class WarderBox:
                 }
 
             self._tool_reversibility[tool_name] = is_reversible
+            self._tool_policies[tool_name] = {
+                "cost": cost, "risk": risk, "reversible": is_reversible,
+            }
             self._estimator.set_tool_cost(tool_name, cost)
 
             @functools.wraps(func)
@@ -480,6 +521,56 @@ class WarderBox:
             self._notifier.emit(event, payload)
         return result
 
+    # -- Policy fingerprint --
+
+    def policy_snapshot(self) -> dict[str, Any]:
+        """Everything that decides whether a call runs, as plain data.
+        See :mod:`warderbox.fingerprint` for what it covers."""
+        return describe_policy(self)
+
+    def policy_fingerprint(self) -> str:
+        """The hash of :meth:`policy_snapshot`. Review a policy, then pin its
+        fingerprint with ``approved_policy_hashes=`` to refuse any other."""
+        return policy_hash(policy_text(self.policy_snapshot()))
+
+    def audit_policies(self) -> list[dict[str, Any]]:
+        """The policies recorded in the audit log, with how many entries each
+        decided (empty without ``db_path``)."""
+        return self._logger.policies() if self._logger else []
+
+    def _capture_policy(self, ctx: CallContext) -> None:
+        """Fix the policy for this call before any guard decides it."""
+        if self._logger is None and self._approved_policy_hashes is None:
+            return
+        try:
+            text = policy_text(describe_policy(self))
+        except Exception as e:
+            # No fingerprint: a pin then blocks the call, and the audit entry
+            # is written without one rather than not at all.
+            self._notifier.emit("guard_error", {
+                "tool": ctx.tool, "guard": "policy_fingerprint", "error": str(e),
+            })
+            return
+        ctx.policy_hash = policy_hash(text)
+        add_policy = getattr(self._logger, "add_policy", None)
+        if add_policy is not None:
+            # Like _log(): a faulty logger must not break the call, but the
+            # gap is reported (and the entry's write then fails loudly too).
+            try:
+                add_policy(text)
+            except Exception as e:
+                with self._history_lock:
+                    self._audit_log_errors += 1
+                self._notifier.emit("audit_log_error", {
+                    "tool": ctx.tool, "action_id": ctx.action.id, "error": str(e),
+                })
+        with self._policy_lock:
+            previous, self._last_policy_hash = self._last_policy_hash, ctx.policy_hash
+        if previous is not None and previous != ctx.policy_hash:
+            self._notifier.emit("policy_changed", {
+                "from": previous, "to": ctx.policy_hash, "tool": ctx.tool,
+            })
+
     # -- Guard pipeline --
 
     def add_guard(self, guard: Guard, before: str = "budget") -> None:
@@ -493,6 +584,8 @@ class WarderBox:
     def _enter_guards(self, ctx: CallContext) -> ActionResult | None:
         """Run the guards. None means the tool should run now, with the
         reservations recorded in ``ctx``. Anything else is the final result."""
+        if ctx.policy_hash is None:
+            self._capture_policy(ctx)
         guard: Guard | None = None
         try:
             for guard in self._guards:
@@ -540,6 +633,7 @@ class WarderBox:
 
     def _make_result(self, ctx: CallContext, **fields: Any) -> ActionResult:
         fields.setdefault("snapshot_id", ctx.snapshot_id)
+        fields.setdefault("policy_hash", ctx.policy_hash)
         if ctx.is_fallback:
             fields.setdefault("fallback_tool", ctx.tool)
             fields.setdefault("reversible", self._tool_reversibility.get(ctx.tool))
@@ -560,6 +654,7 @@ class WarderBox:
             block_reason="Duplicate call blocked (cached result available)",
             output=cached,
             fallback_tool=ctx.tool if ctx.is_fallback else None,
+            policy_hash=ctx.policy_hash,
         )
         self._append_history(result)
         self._log(result)
@@ -597,6 +692,8 @@ class WarderBox:
             kwargs=primary.kwargs,
             risk_override=primary.risk_override,
             route=route,
+            # Decided under the same policy as the primary call.
+            policy_hash=primary.policy_hash,
         )
         early = self._enter_guards(ctx)
         if early is not None:

@@ -2,6 +2,26 @@
 
 All notable changes to WarderBox are documented here.
 
+## [0.3.9] - 2026-12-22
+
+The audit log now shows which policy decided each action, and approved policies
+can be pinned so that calls under any other policy do not run (1058 tests).
+**WarderBox is now licensed under Apache 2.0**, so commercial use no longer
+needs a separate license.
+
+### Added
+- **Policy fingerprint** (`fingerprint.py`, `logger.py`, `shield.py`): every audit entry records which policy decided it. The fingerprint covers risk rules (custom ones by source code), guards, per-tool risk and cost, `on_block`, capabilities, approval, budget, rate limits, quotas, circuit breaker, output rules, fallbacks, timeouts, chaos, mode, component classes and the WarderBox version. Custom rules are covered with the globals they use: module constants, settings read from your own modules and the helpers they call. It is part of each entry's hash; each distinct policy is stored once in `audit_policies` and checked by `verify_audit()`. `policy_fingerprint()`, `policy_snapshot()`, `audit_policies()`
+- **Approved policies**: `WarderBox(approved_policy_hashes=[...])` or `approved_policy_hashes:` in a policy file blocks calls under any other policy, before they run. Malformed or empty pins stop startup
+- **Events**: `policy_changed`, `policy_not_approved`
+- **CLI**: `warderbox policies` and `warderbox policies --show <hash>`
+- **Compliance reports**: `policy_versions` lists the policies in force, and a change during the period is flagged
+
+### Changed
+- **License**: Apache License 2.0 (was PolyForm Noncommercial 1.0.0). Use in commercial products and services is allowed. Releases up to and including 0.3.8 remain under PolyForm Noncommercial 1.0.0. A `NOTICE` file carries the copyright
+- `ActionResult.policy_hash` is set when an audit log or approved policies are configured
+- The guard pipeline starts with an `approved_policy` guard (inactive without a pin)
+- Audit databases gain a `policy_hash` column and an `audit_policies` table on first open; older entries keep verifying
+
 ## [0.3.8] - 2026-11-24
 
 Packaging and documentation only; no code changes from 0.3.7.

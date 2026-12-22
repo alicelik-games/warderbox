@@ -71,6 +71,9 @@ class AsyncWarderBox(WarderBox):
                 }
 
             self._tool_reversibility[tool_name] = is_reversible
+            self._tool_policies[tool_name] = {
+                "cost": cost, "risk": risk, "reversible": is_reversible,
+            }
             self._estimator.set_tool_cost(tool_name, cost)
 
             @functools.wraps(func)

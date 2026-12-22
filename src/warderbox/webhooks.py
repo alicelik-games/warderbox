@@ -252,6 +252,8 @@ ALL_EVENTS = frozenset({
     "state_backend_error",
     "cost_reconciled",
     "guard_error",
+    "policy_changed",
+    "policy_not_approved",
 })
 
 

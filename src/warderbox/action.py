@@ -56,6 +56,10 @@ class ActionResult:
     cost_source: str = "declared"
     # The tool ran but its output failed validation and was not returned.
     output_withheld: bool = False
+    # Fingerprint of the policy that decided this call (see
+    # warderbox.fingerprint). Set when an audit log or approved policies are
+    # configured.
+    policy_hash: str | None = None
 
     @property
     def success(self) -> bool:

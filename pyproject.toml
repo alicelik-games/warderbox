@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "warderbox"
-version = "0.3.8"
+version = "0.3.9"
 description = "AI agent safety platform: pre-execution cost estimation, execution timeout, idempotency guard, output validation, fallback routing, quotas, smart model routing, cost anomaly detection, rollback, budget control, circuit breakers, tracing, compliance, and chaos testing."
 readme = "README.md"
-license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 authors = [
     { name = "Ali Çelik", email = "alicelik1980@gmail.com" },

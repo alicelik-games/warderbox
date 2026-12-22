@@ -53,6 +53,10 @@ class AuditReport:
     top_expensive_tools: list[dict] = field(default_factory=list)
     hourly_distribution: dict[str, int] = field(default_factory=dict)
     anomalies: list[str] = field(default_factory=list)
+    # The policies that decided the period's actions, in order of first use:
+    # [{"hash", "entries", "blocked"}]. Entries logged before policies were
+    # recorded are counted under hash None.
+    policy_versions: list[dict] = field(default_factory=list)
 
     @property
     def block_rate(self) -> float:
@@ -90,6 +94,15 @@ class AuditReport:
             for t in self.top_expensive_tools[:5]:
                 lines.append(f"  {t['tool']}: ${t['cost']:.2f} ({t['calls']} calls)")
 
+        if self.policy_versions:
+            lines.append("")
+            lines.append("Policies in force:")
+            for p in self.policy_versions:
+                lines.append(
+                    f"  {p['hash'] or 'not recorded'}: {p['entries']} actions, "
+                    f"{p['blocked']} blocked"
+                )
+
         if self.anomalies:
             lines.append("")
             lines.append("Anomalies detected:")
@@ -116,6 +129,7 @@ class AuditReport:
             "top_expensive_tools": self.top_expensive_tools,
             "hourly_distribution": self.hourly_distribution,
             "anomalies": self.anomalies,
+            "policy_versions": self.policy_versions,
         }
 
 
@@ -139,6 +153,8 @@ class ComplianceReporter:
             conn.execute("ALTER TABLE actions ADD COLUMN fallback_tool TEXT")
         if "reversible" not in columns:
             conn.execute("ALTER TABLE actions ADD COLUMN reversible INTEGER")
+        if "policy_hash" not in columns:
+            conn.execute("ALTER TABLE actions ADD COLUMN policy_hash TEXT")
         conn.commit()
         try:
             return self._build_report(conn, start, end)
@@ -230,6 +246,19 @@ class ComplianceReporter:
         ):
             report.hourly_distribution[r["hour"] or "??"] = r["cnt"]
 
+        for r in conn.execute(
+            f"SELECT policy_hash, COUNT(*) as cnt, "
+            f"SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) as blocked, "
+            f"MIN(rowid) as first FROM actions {where} "
+            f"GROUP BY policy_hash ORDER BY first, policy_hash",
+            params,
+        ):
+            report.policy_versions.append({
+                "hash": r["policy_hash"],
+                "entries": r["cnt"],
+                "blocked": r["blocked"] or 0,
+            })
+
         report.anomalies = self._detect_anomalies(report)
 
         return report
@@ -256,6 +285,13 @@ class ComplianceReporter:
         if critical > 0:
             anomalies.append(
                 f"{critical} CRITICAL-risk actions attempted"
+            )
+
+        recorded = [p for p in report.policy_versions if p["hash"] is not None]
+        if len(recorded) > 1:
+            anomalies.append(
+                f"Policy changed during the period ({len(recorded)} versions) — "
+                f"check that each one was approved"
             )
 
         if report.total_cost > 100:

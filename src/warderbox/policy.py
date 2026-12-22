@@ -25,6 +25,8 @@ Example policy.yaml:
     webhooks:
       - url: https://hooks.slack.com/services/xxx
         events: [action_blocked, budget_exceeded]
+    approved_policy_hashes:          # optional: refuse any other policy
+      - sha256:<from shield.policy_fingerprint()>
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from warderbox.shield import WarderBox
+from warderbox.shield import WarderBox, _approved_hashes
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -143,6 +145,11 @@ def _validate_config(config: dict[str, Any]) -> list[str]:
         config.get("require_audit_key"), bool
     ):
         issues.append("require_audit_key must be a boolean")
+    if config.get("approved_policy_hashes") is not None:
+        try:
+            _approved_hashes(config["approved_policy_hashes"])
+        except (TypeError, ValueError) as e:
+            issues.append(str(e))
 
     valid_risk = {"low", "medium", "high", "critical"}
     for i, rule in enumerate(config.get("rules", [])):

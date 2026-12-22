@@ -66,6 +66,7 @@ class CallContext:
     t0: float = 0.0
     entered: list[Guard] = field(default_factory=list)
     inflight: Any = None  # a retry resumes a timed-out attempt through this
+    policy_hash: str | None = None  # the policy deciding this call
 
     @property
     def is_fallback(self) -> bool:
@@ -105,6 +106,22 @@ class Guard:
 
 def _backend_down(error: Exception) -> Block:
     return Block(f"State backend unavailable: {error}", "state_backend_error")
+
+
+class ApprovedPolicyGuard(Guard):
+    """First gate: with approved policies pinned, a call under any other
+    policy does not run."""
+
+    name = "approved_policy"
+
+    def check(self, ctx):
+        approved = ctx.shield._approved_policy_hashes
+        if approved is None or ctx.policy_hash in approved:
+            return None
+        return Block(
+            f"Policy {ctx.policy_hash} is not approved{ctx.label}",
+            "policy_not_approved",
+        )
 
 
 class CapabilityGuard(Guard):
@@ -369,6 +386,7 @@ class TestModeGuard(Guard):
 
 def default_guards() -> list[Guard]:
     return [
+        ApprovedPolicyGuard(),
         CapabilityGuard(),
         IdempotencyCheckGuard(),
         CircuitBreakerGuard(),

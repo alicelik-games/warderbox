@@ -19,6 +19,11 @@ sequence number and its own content. What that proves depends on the mode:
 Opening a keyed log with a different key raises :class:`AuditKeyError` before
 anything is written, so a mistyped key cannot mark a healthy log as damaged.
 Without a key a keyed log can still be read, but not written to.
+
+Each entry also names the policy that decided it (``policy_hash``, covered by
+the entry's hash) and the log keeps every such policy in ``audit_policies``,
+so a valid chain also shows which rules were in force. See
+:mod:`warderbox.fingerprint`.
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from warderbox.action import ActionResult
+from warderbox.fingerprint import policy_hash
 from warderbox.masking import DataMasker
 
 _STATEMENTS = (
@@ -54,10 +60,19 @@ CREATE TABLE IF NOT EXISTS actions (
     prev_hash TEXT,
     entry_hash TEXT,
     seq INTEGER,
+    policy_hash TEXT,
     timestamp REAL NOT NULL
 )
 """,
     "CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    # Each distinct policy once, addressed by its hash: see warderbox.fingerprint.
+    """
+CREATE TABLE IF NOT EXISTS audit_policies (
+    hash TEXT PRIMARY KEY,
+    policy TEXT NOT NULL,
+    first_seq INTEGER NOT NULL
+)
+""",
     "CREATE INDEX IF NOT EXISTS idx_actions_tool ON actions(tool_name)",
     "CREATE INDEX IF NOT EXISTS idx_actions_ts ON actions(timestamp)",
     "CREATE INDEX IF NOT EXISTS idx_actions_blocked ON actions(blocked)",
@@ -71,9 +86,12 @@ _ADDED_COLUMNS = {
     "prev_hash": "TEXT",
     "entry_hash": "TEXT",
     "seq": "INTEGER",
+    "policy_hash": "TEXT",
 }
 
 _KEYED_PREFIX = "hmac:"
+# Policies seen but not yet stored with an entry. Normally one or two.
+_MAX_PENDING_POLICIES = 1024
 _HASHED_FIELDS = (
     "id", "tool_name", "args", "risk", "cost", "blocked", "block_reason",
     "error", "output", "snapshot_id", "fallback_tool", "reversible", "timestamp",
@@ -88,6 +106,19 @@ def _canonical(payload: dict[str, Any]) -> bytes:
 
 def _hash_payload(payload: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical(payload)).hexdigest()
+
+
+def _row_payload(data: dict[str, Any], prev_hash: str | None) -> dict[str, Any]:
+    """What an entry's hash covers. Fields added in later versions are only
+    included when set, so entries written before them still verify, and
+    clearing one on a newer entry breaks its hash."""
+    payload = {name: data[name] for name in _HASHED_FIELDS}
+    payload["prev_hash"] = prev_hash
+    if data.get("seq") is not None:
+        payload["seq"] = data["seq"]
+    if data.get("policy_hash") is not None:
+        payload["policy_hash"] = data["policy_hash"]
+    return payload
 
 
 _KEY_CHECK_LABEL = b"warderbox-audit-key-check-v1"
@@ -124,6 +155,10 @@ class ActionLogger:
         )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        self._policies_lock = threading.Lock()
+        self._policy_texts: dict[str, str] = {}
+        # Policies this connection has committed: no need to write them again.
+        self._stored_policies: set[str] = set()
         with self._lock:
             self._initialize()
         # Mask PII/secrets by default. Pass
@@ -154,6 +189,10 @@ class ActionLogger:
                     self._conn.execute(
                         f"ALTER TABLE actions ADD COLUMN {name} {kind}"
                     )
+            # After the migration: older databases gain the column above.
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_actions_policy ON actions(policy_hash)"
+            )
             self._load_chain()
             self._conn.commit()
         except BaseException:
@@ -199,10 +238,7 @@ class ActionLogger:
         if row is None:
             return None
         data = dict(row)
-        payload = {name: data[name] for name in _HASHED_FIELDS}
-        payload["prev_hash"] = data["prev_hash"]
-        if data["seq"] is not None:
-            payload["seq"] = data["seq"]
+        payload = _row_payload(data, data["prev_hash"])
         return hmac.compare_digest(data["entry_hash"], self._digest(payload, keyed=True))
 
     def _confirm_key(self, mac: str | None) -> None:
@@ -337,7 +373,24 @@ class ActionLogger:
             suffix += 1
         return candidate
 
+    def add_policy(self, text: str) -> str:
+        """Make a policy (canonical text from :mod:`warderbox.fingerprint`)
+        available to entries that name it in ``result.policy_hash``. It is
+        stored with the first such entry. Returns its hash."""
+        name = policy_hash(text)
+        with self._policies_lock:
+            self._policy_texts.pop(name, None)
+            self._policy_texts[name] = text
+            while len(self._policy_texts) > _MAX_PENDING_POLICIES:
+                self._policy_texts.pop(next(iter(self._policy_texts)))
+        return name
+
     def log(self, result: ActionResult) -> None:
+        """Append one entry. Its ``policy_hash`` goes into the entry's own
+        hash; the policy text is stored once, in ``audit_policies``."""
+        p_hash = result.policy_hash
+        with self._policies_lock:
+            policy = self._policy_texts.get(p_hash) if p_hash else None
         args = result.action.args
         output = result.output
         error = result.error
@@ -383,15 +436,29 @@ class ActionLogger:
                     "timestamp": result.action.timestamp,
                 }
                 entry_hash = self._digest(
-                    {**entry, "prev_hash": prev_hash, "seq": seq},
+                    _row_payload({**entry, "seq": seq, "policy_hash": p_hash}, prev_hash),
                     keyed=self._key is not None,
                 )
+                if p_hash is not None and p_hash not in self._stored_policies:
+                    if policy is not None:
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO audit_policies "
+                            "(hash, policy, first_seq) VALUES (?, ?, ?)",
+                            (p_hash, policy, seq),
+                        )
+                    elif not self._conn.execute(
+                        "SELECT 1 FROM audit_policies WHERE hash = ?", (p_hash,)
+                    ).fetchone():
+                        # Never name a policy the log cannot show.
+                        raise ValueError(
+                            f"policy {p_hash} was not added to the audit log"
+                        )
                 # A direct SQL UPDATE still changes the row, but the verifier
                 # detects it.
                 self._conn.execute(
                     """INSERT INTO actions
-                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, policy_hash, timestamp)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         entry["id"],
                         entry["tool_name"],
@@ -408,6 +475,7 @@ class ActionLogger:
                         prev_hash,
                         entry_hash,
                         seq,
+                        p_hash,
                         entry["timestamp"],
                     ),
                 )
@@ -415,6 +483,8 @@ class ActionLogger:
                 chain["head"] = entry_hash
                 self._save_chain(chain)
                 self._conn.commit()
+                if p_hash is not None:
+                    self._stored_policies.add(p_hash)
             except BaseException:
                 self._conn.rollback()
                 raise
@@ -487,9 +557,14 @@ class ActionLogger:
                     "SELECT * FROM actions ORDER BY COALESCE(seq, -1), rowid"
                 ).fetchall()
                 chain, mac = self._read_meta()
+                policies = dict(self._conn.execute(
+                    "SELECT hash, policy FROM audit_policies"
+                ).fetchall())
             finally:
                 self._conn.rollback()
         reason, verified = self._verify_rows(rows, chain, mac, expected_head)
+        if reason is None:
+            reason = self._verify_policies(rows, policies)
         return {
             "ok": reason is None,
             "reason": reason,
@@ -534,12 +609,9 @@ class ActionLogger:
                     ), position
                 if position >= keyed_since and not keyed:
                     return f"unkeyed entry at position {position}", position
-            payload = {name: data[name] for name in _HASHED_FIELDS}
-            payload["prev_hash"] = prev_hash
-            if data["seq"] is not None:
-                if data["seq"] != position:
-                    return f"sequence gap at position {position}", position
-                payload["seq"] = data["seq"]
+            if data["seq"] is not None and data["seq"] != position:
+                return f"sequence gap at position {position}", position
+            payload = _row_payload(data, prev_hash)
             expected = self._digest(payload, keyed=keyed)
             if (
                 not hmac.compare_digest(entry_hash, expected)
@@ -565,6 +637,46 @@ class ActionLogger:
         if expected_head and expected_head.get("count") and not anchored:
             return "anchored entry is missing", position
         return None, position
+
+    @staticmethod
+    def _verify_policies(
+        rows: list[sqlite3.Row], policies: dict[str, str]
+    ) -> str | None:
+        """Every entry's policy must be stored, and stored unchanged. The
+        entry hash already covers which policy it names."""
+        checked: set[str] = set()
+        for row in rows:
+            name = row["policy_hash"]
+            if name is None or name in checked:
+                continue
+            text = policies.get(name)
+            if text is None:
+                return f"policy {name} of entry '{row['id']}' is missing"
+            if not hmac.compare_digest(policy_hash(text), name):
+                return f"stored policy {name} does not match its hash"
+            checked.add(name)
+        return None
+
+    def policies(self) -> list[dict[str, Any]]:
+        """The distinct policies recorded, oldest first, with how many
+        entries each decided. See :mod:`warderbox.fingerprint`."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT p.hash, p.policy, p.first_seq,
+                          (SELECT COUNT(*) FROM actions a WHERE a.policy_hash = p.hash)
+                   FROM audit_policies p ORDER BY p.first_seq"""
+            ).fetchall()
+        out = []
+        for name, text, first_seq, entries in rows:
+            try:
+                policy: Any = json.loads(text)
+            except ValueError:
+                policy = None
+            out.append({
+                "hash": name, "first_seq": first_seq, "entries": entries,
+                "policy": policy,
+            })
+        return out
 
     def export_json(self, path: str | Path) -> int:
         with self._lock:

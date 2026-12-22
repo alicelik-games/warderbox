@@ -50,6 +50,31 @@ def cmd_export(args: argparse.Namespace) -> None:
     logger.close()
 
 
+def cmd_policies(args: argparse.Namespace) -> None:
+    """The policies that decided the logged actions: what to review."""
+    logger = ActionLogger(args.db)
+    try:
+        policies = logger.policies()
+    finally:
+        logger.close()
+    if args.show:
+        matches = [p for p in policies if p["hash"].startswith(args.show)]
+        if len(matches) != 1:
+            print(
+                f"No policy matches {args.show!r}" if not matches
+                else f"{args.show!r} matches {len(matches)} policies; give more of the hash",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(json.dumps(matches[0]["policy"], indent=2, sort_keys=True))
+        return
+    if not policies:
+        print("No policies recorded yet.")
+        return
+    for p in policies:
+        print(f"{p['hash']}  first entry #{p['first_seq']}  {p['entries']} entries")
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     issues = validate_policy(args.policy_file)
     if not issues:
@@ -93,6 +118,11 @@ def main() -> None:
     export_p = sub.add_parser("export", help="Export logs to JSON")
     export_p.add_argument("output", help="Output JSON file path")
 
+    policies_p = sub.add_parser(
+        "policies", help="List the policies recorded in the audit log"
+    )
+    policies_p.add_argument("--show", metavar="HASH", help="Print one policy (hash or prefix)")
+
     validate_p = sub.add_parser("validate", help="Validate a policy file")
     validate_p.add_argument("policy_file", help="Path to policy YAML/JSON file")
 
@@ -117,6 +147,7 @@ def _run(args: argparse.Namespace) -> None:
         "stats": cmd_stats,
         "logs": cmd_logs,
         "export": cmd_export,
+        "policies": cmd_policies,
         "validate": cmd_validate,
         "dashboard": cmd_dashboard,
     }

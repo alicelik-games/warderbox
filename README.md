@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/warderbox/"><img src="https://img.shields.io/pypi/v/warderbox?color=blue" alt="PyPI"/></a>
-  <a href="https://github.com/alicelik-games/warderbox/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20NC-blue" alt="License"/></a>
+  <a href="https://github.com/alicelik-games/warderbox/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"/></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11+-blue" alt="Python"/></a>
   <a href="https://pypi.org/project/warderbox/"><img src="https://img.shields.io/pypi/dm/warderbox?color=orange" alt="Downloads"/></a>
 </p>
@@ -299,6 +299,69 @@ Moving an existing database to a key is explicit: call
 then verification fails, so a forged unkeyed log cannot be adopted silently.
 If logging itself fails, the tool call still returns, the `audit_log_error`
 event fires and `stats()["audit_log_errors"]` goes up.
+
+### Which Policy Decided Each Action
+
+A perfect hash chain proves the entries were not edited, not that the rules
+behind them were the approved ones: a quietly loosened rule still produces a
+valid chain. So every entry also records a fingerprint of the policy in force
+when the call started, and the log stores each distinct policy once. The
+fingerprint is part of the entry's hash, so it cannot be swapped afterwards.
+
+The policy covers everything that can block, allow or reroute a call: risk
+rules (custom rules by their source code), guards, per-tool risk and cost,
+`on_block`, capabilities, approval, budget, rate limits, quotas, circuit
+breaker, output rules, fallbacks, timeouts, chaos, the mode, the classes doing
+the work and the WarderBox version (for the built-in rules).
+
+```python
+shield.policy_fingerprint()   # "sha256:..." for the policy as configured now
+shield.policy_snapshot()      # the same policy as plain data, to review
+shield.audit_policies()       # policies in the log, with how many entries each decided
+```
+
+```bash
+warderbox --db audit.db policies              # list recorded policies
+warderbox --db audit.db policies --show 3f2a  # print one, by hash prefix
+```
+
+To refuse calls under a policy nobody approved, pin the fingerprints you
+reviewed. Any other policy, including one changed at runtime, blocks the call
+before it runs; the blocked entry records the unapproved fingerprint and the
+`policy_not_approved` event fires. `policy_changed` fires whenever the
+fingerprint moves.
+
+```python
+shield = WarderBox(budget=5.0, db_path="audit.db",
+                   approved_policy_hashes=["sha256:3f2a..."])
+```
+
+```yaml
+approved_policy_hashes:
+  - sha256:3f2a...
+```
+
+Take the fingerprint from the configured application (after its tools are
+registered, since they are part of the policy), review `policy_snapshot()`,
+and keep the approved hash in version control next to the code. Upgrading
+WarderBox changes the fingerprint, so it needs approving again.
+
+A custom rule is covered together with what it uses: the module constants,
+lists and patterns it reads (also `settings.NAME` from your own modules) and the
+helper functions and classes it calls. Editing `BLOCKED = [...]` or emptying it
+at runtime changes the fingerprint. Values a rule closes over or reads are
+recorded as digests, so a secret in a rule never reaches the database.
+Re-hashing them costs time on every call: about 0.6 ms for a rule reading a
+10,000-entry list.
+
+Limits: state a rule reads through an object it holds (`self.patterns`) is not
+covered, nor are attributes of installed packages and the standard library, or
+a custom guard's instance attributes (its class source is). Objects like these
+often carry counters, which would change the fingerprint on every call; keep
+rules as plain functions or config rules. Rules without source code (typed
+into a REPL) are recorded by bytecode, which differs between Python versions.
+Compliance reports list the policies in force and flag a change during the
+period.
 
 ## Observability
 
@@ -743,7 +806,7 @@ restore function.
 
 ## Stats
 
-- **45 Python modules**, 1013 tests
+- **37 modules**, 1058 tests
 - **Zero mandatory dependencies**
 - **5 framework integrations**
 - Works with Python 3.11+
@@ -754,10 +817,10 @@ restore function.
 
 ## License
 
-This project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+WarderBox is licensed under the [Apache License 2.0](LICENSE): free to use,
+modify and distribute, including in commercial products and services. See
+[NOTICE](NOTICE) for attribution.
 
-**Free for:** personal use, research, education, hobby projects, non-profit organizations, and government institutions.
-
-**Commercial use requires a separate license.** If you want to use WarderBox in a commercial product, SaaS platform, or enterprise environment, please contact us for commercial licensing terms.
-
-**Commercial Licensing Contact:** [alicelik1980@gmail.com](mailto:alicelik1980@gmail.com)
+Releases up to and including 0.3.8 were published under the PolyForm
+Noncommercial License 1.0.0 and remain under that license. Upgrade to 0.3.9 or
+later for Apache 2.0.
