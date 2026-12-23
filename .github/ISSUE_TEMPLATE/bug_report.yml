@@ -1,0 +1,79 @@
+name: Bug report
+description: Something does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+        **Found a security problem?** Do not file it here. Use
+        [private reporting](https://github.com/alicelik-games/warderbox/security/advisories/new) instead.
+        Remove API keys, tokens and personal data from anything you paste.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem?
+      options:
+        - An action was not blocked but should have been
+        - An action was blocked but should not have been
+        - Error or crash
+        - Wrong cost, budget, quota or rate limit
+        - Rollback, audit log or dashboard problem
+        - Framework integration problem
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal code to reproduce
+      description: The smallest script or policy file that shows the problem.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or traceback
+      render: text
+  - type: input
+    id: warderbox-version
+    attributes:
+      label: WarderBox version
+      description: "Run: python -c \"import warderbox; print(warderbox.__version__)\""
+      placeholder: "0.3.9"
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      placeholder: "3.12"
+    validations:
+      required: true
+  - type: dropdown
+    id: integration
+    attributes:
+      label: Framework
+      options:
+        - Plain Python
+        - OpenAI Agents SDK
+        - Anthropic Claude SDK
+        - LangChain
+        - CrewAI
+        - AutoGen
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "macOS 15, Ubuntu 24.04, Windows 11..."

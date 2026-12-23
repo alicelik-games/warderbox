@@ -1,0 +1,21 @@
+name: Question
+description: Ask how to use WarderBox.
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you are trying to do, and what you have tried so far.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code (optional)
+      render: python
+  - type: input
+    id: warderbox-version
+    attributes:
+      label: WarderBox version
+      placeholder: "0.3.9"
