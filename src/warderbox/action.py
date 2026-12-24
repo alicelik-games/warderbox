@@ -60,6 +60,10 @@ class ActionResult:
     # warderbox.fingerprint). Set when an audit log or approved policies are
     # configured.
     policy_hash: str | None = None
+    # The human-approval decision for this call, when one was asked for:
+    # {"decision", "approver", "reason", "waited"}. Recorded in the audit
+    # entry and covered by its hash.
+    approval: dict[str, Any] | None = None
 
     @property
     def success(self) -> bool:

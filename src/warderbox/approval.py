@@ -49,6 +49,8 @@ class ApprovalResult:
     approver: str | None = None
     reason: str | None = None
     elapsed: float = 0.0
+    # Set when on_approval_request raised: nobody may have been asked.
+    notify_error: str | None = None
 
     @property
     def approved(self) -> bool:
@@ -64,6 +66,9 @@ class ApprovalPolicy:
     auto_deny_on_timeout: bool = True
     escalate_to: callable | None = None
     required_for_risk: str | None = None
+    # CRITICAL calls to this tool go to a person instead of being blocked.
+    # Off unless require_approval(..., allow_critical=True) set it.
+    allow_critical: bool = False
 
 
 class ApprovalManager:
@@ -90,12 +95,35 @@ class ApprovalManager:
         timeout: float | None = None,
         auto_deny: bool = True,
         escalate_to: callable | None = None,
+        allow_critical: bool = False,
     ) -> None:
+        """Ask a person before *tool_name* runs.
+
+        CRITICAL calls (destructive SQL, custom critical rules) are blocked
+        outright even here. ``allow_critical=True`` sends them to a person
+        instead, for this tool only: they run only after ``approve()`` names
+        an approver, and a timeout, a denial or a missing approval manager
+        still blocks them. It cannot be combined with ``escalate_to``, which
+        can approve without anyone being asked.
+        """
+        if allow_critical and escalate_to is not None:
+            raise ValueError(
+                f"require_approval('{tool_name}'): allow_critical=True cannot be "
+                f"combined with escalate_to; a CRITICAL call must be approved "
+                f"by a person through approve()"
+            )
         self._policies[tool_name] = ApprovalPolicy(
             timeout=timeout or self._default_timeout,
             auto_deny_on_timeout=auto_deny,
             escalate_to=escalate_to,
+            allow_critical=bool(allow_critical),
         )
+
+    def allows_critical(self, tool_name: str) -> bool:
+        """Whether CRITICAL calls to *tool_name* may be sent for approval."""
+        with self._lock:
+            policy = self._policies.get(tool_name)
+        return bool(policy and policy.allow_critical)
 
     def require_approval_for_risk(
         self,
@@ -103,6 +131,9 @@ class ApprovalManager:
         timeout: float | None = None,
         auto_deny: bool = True,
     ) -> None:
+        """Ask a person before any call at or above *risk_level*. CRITICAL
+        calls stay blocked: only ``require_approval(tool, allow_critical=True)``
+        sends them for approval, one named tool at a time."""
         policy = ApprovalPolicy(
             timeout=timeout or self._default_timeout,
             auto_deny_on_timeout=auto_deny,
@@ -159,6 +190,7 @@ class ApprovalManager:
         with self._lock:
             self._pending[request_id] = event
 
+        notify_error = None
         if self._on_request:
             try:
                 self._on_request(
@@ -167,8 +199,11 @@ class ApprovalManager:
                     args=args or {},
                     risk_level=risk_level,
                 )
-            except Exception:
-                pass  # notification callback must not abort the approval flow
+            except Exception as e:
+                # The request keeps waiting: someone may still answer through
+                # pending_requests. The failure is recorded on the decision so
+                # a denial caused by it can be told apart from a real "no".
+                notify_error = f"{type(e).__name__}: {e}"
 
         start = time.time()
         approved = event.wait(timeout=policy.timeout)
@@ -179,6 +214,7 @@ class ApprovalManager:
 
             if request_id in self._decisions:
                 result = self._decisions.pop(request_id)
+                result.tool_name = tool_name
                 result.elapsed = elapsed
             elif approved:
                 result = ApprovalResult(
@@ -237,6 +273,11 @@ class ApprovalManager:
                         elapsed=elapsed,
                     )
 
+        if notify_error is not None:
+            result.notify_error = notify_error
+            if not result.approved:
+                note = f"approval request could not be sent ({notify_error})"
+                result.reason = f"{result.reason}; {note}" if result.reason else note
         self._history.append(result)
         return result
 

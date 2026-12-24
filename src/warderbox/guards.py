@@ -67,6 +67,7 @@ class CallContext:
     entered: list[Guard] = field(default_factory=list)
     inflight: Any = None  # a retry resumes a timed-out attempt through this
     policy_hash: str | None = None  # the policy deciding this call
+    approval: dict | None = None  # the human-approval decision, when asked
 
     @property
     def is_fallback(self) -> bool:
@@ -199,7 +200,26 @@ class RiskGuard(Guard):
         ctx.action.risk = risk
         ctx.reasons = reasons
         if risk == RiskLevel.CRITICAL:
-            return Block(f"CRITICAL risk blocked{ctx.label}: {'; '.join(reasons)}")
+            blocked = Block(f"CRITICAL risk blocked{ctx.label}: {'; '.join(reasons)}")
+            approval = shield._approval
+            # Only a tool explicitly opted in with allow_critical=True may ask a
+            # person; on a fallback, the tool that will run must be opted in too.
+            tools = {ctx.action.tool_name, ctx.tool}
+            if approval is None or not all(approval.allows_critical(t) for t in tools):
+                return blocked
+            # Asked here, not left to ApprovalGuard, so no reordering of the
+            # pipeline can let a CRITICAL call through unasked.
+            decision = _ask_approval(ctx, approval, ctx.action.tool_name)
+            if not decision.approved:
+                return _approval_block(ctx, decision)
+            if not decision.approver:
+                ctx.approval["decision"] = "denied"
+                return Block(
+                    f"CRITICAL approval needs an approver name{ctx.label}: "
+                    f"{'; '.join(reasons)}",
+                    "approval_denied",
+                )
+            return None
         if risk == RiskLevel.HIGH and shield._on_block:
             if not shield._consult_on_block(ctx.action, reasons):
                 return Block(f"Blocked by user{ctx.label}: {'; '.join(reasons)}")
@@ -219,19 +239,38 @@ class ApprovalGuard(Guard):
         tools = [ctx.action.tool_name]
         if ctx.tool != ctx.action.tool_name:
             tools.append(ctx.tool)
+        if ctx.approval is not None:
+            return None  # already decided for this call (a CRITICAL approval)
         target = next((t for t in tools if approval.needs_approval(t, risk)), None)
         if target is None:
             return None
-        decision = approval.request_approval(
-            target, args=ctx.action.args, risk_level=risk, action_id=ctx.action.id,
-        )
+        decision = _ask_approval(ctx, approval, target)
         if decision.approved:
             return None
-        return Block(
-            f"Approval {decision.decision.value}{ctx.label}: "
-            f"{decision.reason or 'not approved'}",
-            "approval_denied",
-        )
+        return _approval_block(ctx, decision)
+
+
+def _ask_approval(ctx: CallContext, approval: Any, tool: str) -> Any:
+    """Ask for approval and record the decision on the call."""
+    decision = approval.request_approval(
+        tool, args=ctx.action.args, risk_level=ctx.action.risk.value,
+        action_id=ctx.action.id,
+    )
+    ctx.approval = {
+        "decision": decision.decision.value,
+        "approver": decision.approver,
+        "reason": decision.reason,
+        "waited": round(decision.elapsed, 3),
+    }
+    return decision
+
+
+def _approval_block(ctx: CallContext, decision: Any) -> Block:
+    return Block(
+        f"Approval {decision.decision.value}{ctx.label}: "
+        f"{decision.reason or 'not approved'}",
+        "approval_denied",
+    )
 
 
 class BudgetGuard(Guard):

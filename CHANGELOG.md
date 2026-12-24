@@ -2,6 +2,18 @@
 
 All notable changes to WarderBox are documented here.
 
+## [Unreleased]
+
+### Added
+- **Approval decisions in the audit log** (`guards.py`, `logger.py`, `action.py`): when a human was asked to approve a call, its audit entry records the decision, approver, reason and seconds waited (`approval` column, `ActionResult.approval`). The record is part of the entry's hash, so `verify_audit()` detects a changed approver, a denial turned into an approval, or an erased record. History loaded with `load_history_from_db()` keeps it
+- `ApprovalResult.notify_error`: set when the `on_approval_request` callback raised
+- **Opt-in approval for CRITICAL calls** (`approval.py`, `guards.py`): `require_approval(tool, allow_critical=True)` sends CRITICAL calls to that one tool to a person instead of blocking them. They run only when approved with an approver name; denial, timeout, a missing approver name or no approval manager still block them. Not combinable with `escalate_to`; never enabled by `require_approval_for_risk()`; covered by the policy fingerprint. A fallback route runs only if its tool is opted in too. Without the opt-in, nothing changes: CRITICAL is blocked as before. `ApprovalManager.allows_critical()`
+
+### Changed
+- A failing `on_approval_request` callback is no longer silent: the request still waits for an answer, and a denial or timeout that follows names the failure in its reason
+- A decision made with `approve()` or `deny()` now carries the tool name
+- Audit databases gain an `approval` column on first open; older entries keep verifying. Entries with an approval record do not verify under 0.3.9 or earlier
+
 ## [0.3.9] - 2026-12-22
 
 The audit log now shows which policy decided each action, and approved policies

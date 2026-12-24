@@ -212,13 +212,45 @@ from warderbox import ApprovalManager
 
 approver = ApprovalManager(default_timeout=30.0)
 approver.require_approval("send_email", timeout=60.0)
-approver.require_approval_for_risk("HIGH")  # applies to HIGH and CRITICAL
+approver.require_approval_for_risk("HIGH")  # every HIGH call (CRITICAL stays blocked, see below)
 # auto_deny=False surfaces a timeout as ESCALATED (manual review), not a silent deny
 shield.set_approval(approver)
 
 # From another thread or webhook handler:
-approver.approve(request_id, approver="admin@company.com")
+approver.approve(request_id, approver="admin@company.com", reason="checked the recipient")
 ```
+
+Each decision is written to the audit entry of the call it decided
+(`approval`: decision, approver, reason, seconds waited) and is covered by the
+entry's hash, so `verify_audit()` fails if anyone later changes who approved,
+turns a denial into an approval, or erases the record. The approver is stored
+as your code passed it (not masked) and is not authenticated by WarderBox:
+pass the identity your own sign-in established. The reason is masked like
+other text. If the `on_approval_request` callback raises (for example, Slack
+is down), the request keeps waiting for an answer through
+`pending_requests()`, and a resulting denial or timeout says the request
+could not be sent.
+
+CRITICAL calls (destructive SQL, your own critical rules) are blocked outright,
+approval or not. For a tool where a person should be able to allow one,
+opt it in by name:
+
+```python
+approver.require_approval("run_sql", allow_critical=True)
+```
+
+Each CRITICAL call to `run_sql` then waits for a person and runs only after
+`approve(request_id, approver="...")`. A denial, a timeout, an approval with
+no approver name, or a shield with no approval manager still blocks it. It
+cannot be combined with `escalate_to`, opting in is part of the policy
+fingerprint, and `require_approval_for_risk()` never covers CRITICAL. Other
+tools stay blocked, and so does a fallback route to a tool that is not
+opted in.
+
+For destructive work an agent legitimately needs, expose a narrow tool
+(`delete_session(session_id)` that builds its own query) rather than raw SQL,
+and mark it with `@shield.tool(risk=RiskLevel.HIGH)` so it goes to approval:
+a tool's name alone does not make it risky.
 
 ### Agent Capabilities / Permissions
 
@@ -689,7 +721,7 @@ warderbox dashboard --port 8080    # Start web dashboard
 | LOW | Execute normally | SELECT queries, file reads |
 | MEDIUM | Execute with logging | Outbound messages, moderate operations |
 | HIGH | Ask for approval *(when an ApprovalManager or on_block callback is configured)* | Bulk operations (>100 items) |
-| CRITICAL | Auto-block | DROP TABLE, TRUNCATE, DELETE FROM |
+| CRITICAL | Auto-block *(a person can approve it only for a tool opted in with `allow_critical=True`)* | DROP TABLE, TRUNCATE, DELETE FROM |
 
 SQL detection reads comments, quoting and multiple statements the way databases
 do, and with `warderbox[sql]` adds a real parser. It looks for statements in any

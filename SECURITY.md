@@ -36,7 +36,8 @@ WarderBox is a safety net against agent mistakes, not a security boundary
 are worth a private report:
 
 - An action that a documented rule should rate **CRITICAL** gets through
-  (for example destructive SQL that evades detection).
+  (for example destructive SQL that evades detection), other than one a
+  person approved for a tool opted in with `allow_critical=True`.
 - The audit log can be changed without `verify_audit()` noticing, or an entry
   can be tied to a policy other than the one that decided it.
 - `approved_policy_hashes` can be bypassed.

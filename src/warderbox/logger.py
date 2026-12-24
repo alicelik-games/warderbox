@@ -24,6 +24,14 @@ Each entry also names the policy that decided it (``policy_hash``, covered by
 the entry's hash) and the log keeps every such policy in ``audit_policies``,
 so a valid chain also shows which rules were in force. See
 :mod:`warderbox.fingerprint`.
+
+When a human was asked to approve a call, the entry records the decision
+(``approval``: decision, approver, reason, seconds waited), also covered by
+the entry's hash. The approver name is whatever the code calling
+``ApprovalManager.approve()`` or ``deny()`` passed in: the log proves it was
+recorded and not changed since, not who that person is. It is stored as given
+(not masked), so pass an identifier you are allowed to keep; the reason is
+masked like other text.
 """
 
 from __future__ import annotations
@@ -61,6 +69,7 @@ CREATE TABLE IF NOT EXISTS actions (
     entry_hash TEXT,
     seq INTEGER,
     policy_hash TEXT,
+    approval TEXT,
     timestamp REAL NOT NULL
 )
 """,
@@ -87,6 +96,7 @@ _ADDED_COLUMNS = {
     "entry_hash": "TEXT",
     "seq": "INTEGER",
     "policy_hash": "TEXT",
+    "approval": "TEXT",
 }
 
 _KEYED_PREFIX = "hmac:"
@@ -118,6 +128,8 @@ def _row_payload(data: dict[str, Any], prev_hash: str | None) -> dict[str, Any]:
         payload["seq"] = data["seq"]
     if data.get("policy_hash") is not None:
         payload["policy_hash"] = data["policy_hash"]
+    if data.get("approval") is not None:
+        payload["approval"] = data["approval"]
     return payload
 
 
@@ -395,6 +407,7 @@ class ActionLogger:
         output = result.output
         error = result.error
         block_reason = result.block_reason
+        approval = result.approval
         if self._masker:
             args = self._masker.mask(args)
             if output is not None:
@@ -403,8 +416,22 @@ class ActionLogger:
                 error = self._masker.mask_string(error)
             if block_reason is not None:
                 block_reason = self._masker.mask_string(block_reason)
+            if approval is not None:
+                # The approver is who signed off, the one thing this record
+                # exists to keep, so it is stored as given; the free-text
+                # reason is masked like any other text.
+                approval = {
+                    **approval,
+                    "reason": self._masker.mask_string(approval["reason"])
+                    if isinstance(approval.get("reason"), str)
+                    else approval.get("reason"),
+                }
         args_json = json.dumps(args, default=str)
         output_json = json.dumps(output, default=str) if output is not None else None
+        approval_json = (
+            json.dumps(approval, sort_keys=True, default=str)
+            if approval is not None else None
+        )
         reversible = int(result.reversible) if result.reversible is not None else None
         with self._lock:
             # The write lock covers read-head + insert + write-head, so writers
@@ -436,7 +463,11 @@ class ActionLogger:
                     "timestamp": result.action.timestamp,
                 }
                 entry_hash = self._digest(
-                    _row_payload({**entry, "seq": seq, "policy_hash": p_hash}, prev_hash),
+                    _row_payload(
+                        {**entry, "seq": seq, "policy_hash": p_hash,
+                         "approval": approval_json},
+                        prev_hash,
+                    ),
                     keyed=self._key is not None,
                 )
                 if p_hash is not None and p_hash not in self._stored_policies:
@@ -457,8 +488,8 @@ class ActionLogger:
                 # detects it.
                 self._conn.execute(
                     """INSERT INTO actions
-                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, policy_hash, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, policy_hash, approval, timestamp)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         entry["id"],
                         entry["tool_name"],
@@ -476,6 +507,7 @@ class ActionLogger:
                         entry_hash,
                         seq,
                         p_hash,
+                        approval_json,
                         entry["timestamp"],
                     ),
                 )

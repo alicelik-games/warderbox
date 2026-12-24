@@ -634,6 +634,7 @@ class WarderBox:
     def _make_result(self, ctx: CallContext, **fields: Any) -> ActionResult:
         fields.setdefault("snapshot_id", ctx.snapshot_id)
         fields.setdefault("policy_hash", ctx.policy_hash)
+        fields.setdefault("approval", ctx.approval)
         if ctx.is_fallback:
             fields.setdefault("fallback_tool", ctx.tool)
             fields.setdefault("reversible", self._tool_reversibility.get(ctx.tool))
@@ -655,6 +656,7 @@ class WarderBox:
             output=cached,
             fallback_tool=ctx.tool if ctx.is_fallback else None,
             policy_hash=ctx.policy_hash,
+            approval=ctx.approval,
         )
         self._append_history(result)
         self._log(result)
@@ -1158,6 +1160,12 @@ class WarderBox:
                     output = json.loads(output)
                 except (TypeError, ValueError):
                     pass
+            approval = None
+            if dict(row).get("approval"):
+                try:
+                    approval = json.loads(row["approval"])
+                except (TypeError, ValueError):
+                    approval = None
             rebuilt.append(ActionResult(
                 action=action,
                 output=output,
@@ -1171,6 +1179,7 @@ class WarderBox:
                     None if dict(row).get("reversible") is None
                     else bool(dict(row)["reversible"])
                 ),
+                approval=approval if isinstance(approval, dict) else None,
             ))
 
         with self._history_lock:
