@@ -35,7 +35,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from warderbox.shield import WarderBox, _approved_hashes
+from warderbox.config import validate_config
+from warderbox.shield import WarderBox
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -110,69 +111,4 @@ def validate_policy(path: str | Path) -> list[str]:
 
 
 def _validate_config(config: dict[str, Any]) -> list[str]:
-    issues: list[str] = []
-
-    if "budget" in config and (
-        isinstance(config["budget"], bool)
-        or not isinstance(config["budget"], (int, float))
-    ):
-        issues.append(f"budget should be a number, got {type(config['budget']).__name__}")
-
-    if "mode" in config and config["mode"] not in ("production", "test"):
-        issues.append(f"mode must be 'production' or 'test', got '{config['mode']}'")
-
-    state = config.get("state")
-    if state is not None:
-        if not isinstance(state, dict):
-            issues.append("state must be a mapping")
-        elif state.get("backend") not in ("sqlite", "redis"):
-            issues.append(
-                f"state.backend must be 'sqlite' or 'redis', got {state.get('backend')!r}"
-            )
-        elif state["backend"] == "sqlite" and not state.get("path"):
-            issues.append("state.path is required for the sqlite backend")
-
-    if "namespace" in config and not isinstance(config["namespace"], str):
-        issues.append("namespace must be a string")
-
-    audit_key = config.get("audit_key")
-    if audit_key is not None and not isinstance(audit_key, (str, bytes)):
-        issues.append("audit_key must be a string")
-    audit_key_env = config.get("audit_key_env")
-    if audit_key_env is not None and not isinstance(audit_key_env, str):
-        issues.append("audit_key_env must be a string")
-    if config.get("require_audit_key") is not None and not isinstance(
-        config.get("require_audit_key"), bool
-    ):
-        issues.append("require_audit_key must be a boolean")
-    if config.get("approved_policy_hashes") is not None:
-        try:
-            _approved_hashes(config["approved_policy_hashes"])
-        except (TypeError, ValueError) as e:
-            issues.append(str(e))
-
-    valid_risk = {"low", "medium", "high", "critical"}
-    for i, rule in enumerate(config.get("rules", [])):
-        if not isinstance(rule, dict):
-            issues.append(f"rules[{i}]: must be a dict")
-            continue
-        if "match" not in rule:
-            issues.append(f"rules[{i}]: missing 'match' field")
-        risk = rule.get("risk", "medium")
-        if risk not in valid_risk:
-            issues.append(f"rules[{i}]: invalid risk '{risk}' (use: {valid_risk})")
-
-    for wh in config.get("webhooks", []):
-        if "url" not in wh:
-            issues.append("webhook entry missing 'url'")
-
-    if "global_rpm" in config and (
-        isinstance(config["global_rpm"], bool)
-        or not isinstance(config["global_rpm"], int)
-    ):
-        issues.append("global_rpm should be an integer")
-
-    if "global_rph" in config and not isinstance(config["global_rph"], int):
-        issues.append("global_rph should be an integer")
-
-    return issues
+    return validate_config(config)

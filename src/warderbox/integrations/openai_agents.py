@@ -139,11 +139,7 @@ class OpenAIShieldMiddleware:
         executor = self.executors.get(name)
         if executor is None:
             action = Action(tool_name=name, args={"raw": arguments})
-            return ActionResult(
-                action=action,
-                blocked=True,
-                block_reason=f"Unknown tool: {name}",
-            )
+            return self.shield.record_blocked(action, f"Unknown tool: {name}")
 
         return execute_tool_call(self.shield, name, arguments, executor)
 

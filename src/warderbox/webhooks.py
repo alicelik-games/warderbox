@@ -254,6 +254,7 @@ ALL_EVENTS = frozenset({
     "guard_error",
     "policy_changed",
     "policy_not_approved",
+    "action_rolled_back",
 })
 
 

@@ -64,6 +64,10 @@ class ActionResult:
     # {"decision", "approver", "reason", "waited"}. Recorded in the audit
     # entry and covered by its hash.
     approval: dict[str, Any] | None = None
+    # Which agent made the call, when the shield belongs to one (AgentPool,
+    # or WarderBox(agent_name=...)). Recorded in the audit entry and covered
+    # by its hash.
+    agent: str | None = None
 
     @property
     def success(self) -> bool:

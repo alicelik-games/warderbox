@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import threading
 import time
+import warnings
+from collections import Counter, deque
 from dataclasses import dataclass
 from enum import Enum
 
@@ -78,15 +80,27 @@ class ApprovalManager:
         self,
         default_timeout: float = 30.0,
         on_approval_request: callable | None = None,
-        auto_approve_low_risk: bool = True,
+        auto_approve_low_risk: bool | None = None,
+        max_history: int = 10_000,
     ) -> None:
+        if auto_approve_low_risk is not None:
+            # It never did anything: a tool named in require_approval() always
+            # asks, whatever the call's risk. Kept so existing code still runs.
+            warnings.warn(
+                "ApprovalManager(auto_approve_low_risk=...) has no effect and will "
+                "be removed: tools named in require_approval() always ask a person.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self._default_timeout = default_timeout
         self._on_request = on_approval_request
         self._auto_approve_low = auto_approve_low_risk
         self._policies: dict[str, ApprovalPolicy] = {}
         self._pending: dict[str, threading.Event] = {}
         self._decisions: dict[str, ApprovalResult] = {}
-        self._history: list[ApprovalResult] = []
+        # Recent decisions only; the counts in stats() cover every decision.
+        self._history: deque[ApprovalResult] = deque(maxlen=max_history)
+        self._counts: Counter[str] = Counter()
         self._lock = threading.Lock()
 
     def require_approval(
@@ -278,7 +292,12 @@ class ApprovalManager:
             if not result.approved:
                 note = f"approval request could not be sent ({notify_error})"
                 result.reason = f"{result.reason}; {note}" if result.reason else note
-        self._history.append(result)
+        with self._lock:
+            self._history.append(result)
+            self._counts["total"] += 1
+            self._counts[f"decision:{result.decision.value}"] += 1
+            if result.approved:
+                self._counts["approved"] += 1
         return result
 
     def approve(
@@ -331,23 +350,17 @@ class ApprovalManager:
 
     @property
     def history(self) -> list[ApprovalResult]:
-        return list(self._history)
+        """The most recent decisions (``max_history`` of them)."""
+        with self._lock:
+            return list(self._history)
 
     def stats(self) -> dict:
-        total = len(self._history)
-        approved = sum(1 for r in self._history if r.approved)
-        denied = sum(
-            1 for r in self._history
-            if r.decision == ApprovalDecision.DENIED
-        )
-        timed_out = sum(
-            1 for r in self._history
-            if r.decision == ApprovalDecision.TIMEOUT
-        )
+        with self._lock:
+            counts = dict(self._counts)
         return {
-            "total_requests": total,
-            "approved": approved,
-            "denied": denied,
-            "timed_out": timed_out,
+            "total_requests": counts.get("total", 0),
+            "approved": counts.get("approved", 0),
+            "denied": counts.get(f"decision:{ApprovalDecision.DENIED.value}", 0),
+            "timed_out": counts.get(f"decision:{ApprovalDecision.TIMEOUT.value}", 0),
             "pending": self.pending_count,
         }

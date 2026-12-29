@@ -6,7 +6,10 @@ complementing the sliding-window rate limiter with longer-term caps.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -224,13 +227,19 @@ class QuotaManager:
                             f"{usage.current_calls}/{usage.limit.max_calls} "
                             f"{usage.limit.period.value}"
                         )
-            changed = False
+            counted = []
             for scope in (tool_name, "global"):
                 for usage in self._quotas.get(scope, []):
                     usage.current_calls += 1
-                    changed = True
-            if changed:
-                self._save()
+                    counted.append(usage)
+            if counted:
+                try:
+                    self._save()
+                except BaseException:
+                    # Not saved, not counted: the call does not run.
+                    for usage in counted:
+                        usage.current_calls -= 1
+                    raise
             return True, None
 
     def release(self, tool_name: str) -> None:
@@ -319,35 +328,59 @@ class QuotaManager:
             ]
             for scope, usages in self._quotas.items()
         }
+        # Write a new file and move it into place: a crash mid-write leaves
+        # the previous counts, never a truncated file. Errors propagate, so a
+        # count that was not saved is not treated as recorded.
+        target = Path(self._persist_path)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
         try:
-            Path(self._persist_path).write_text(json.dumps(data))
-        except OSError:
-            pass
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def _load(self) -> None:
+        """Read persisted counters. A missing file starts empty; a damaged
+        one raises, since starting from zero would hand out the whole quota
+        again."""
+        path = Path(self._persist_path)
         try:
-            data = json.loads(Path(self._persist_path).read_text())
-        except (OSError, ValueError):
+            text = path.read_text()
+        except FileNotFoundError:
             return
-        for scope, items in data.items():
-            usages = []
-            for it in items:
-                try:
-                    period = QuotaPeriod(it["period"])
-                except ValueError:
-                    continue
-                limit = QuotaLimit(
-                    period=period,
-                    max_calls=it["max_calls"],
-                    scope=it.get("scope", scope),
-                )
-                usages.append(QuotaUsage(
-                    limit=limit,
-                    current_calls=it.get("current_calls", 0),
-                    window_start=it.get("window_start", time.time()),
-                ))
-            if usages:
-                self._quotas[scope] = usages
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("not a mapping")
+            loaded: dict[str, list[QuotaUsage]] = {}
+            for scope, items in data.items():
+                if not isinstance(items, list):
+                    raise ValueError(f"{scope!r} is not a list")
+                usages = []
+                for it in items:
+                    limit = QuotaLimit(
+                        period=QuotaPeriod(it["period"]),
+                        max_calls=int(it["max_calls"]),
+                        scope=it.get("scope", scope),
+                    )
+                    usages.append(QuotaUsage(
+                        limit=limit,
+                        current_calls=int(it.get("current_calls", 0)),
+                        window_start=float(it.get("window_start", time.time())),
+                    ))
+                if usages:
+                    loaded[scope] = usages
+        except (ValueError, KeyError, TypeError) as e:
+            raise ValueError(
+                f"quota state in {path} is damaged ({e}); restore it from a "
+                f"backup, or delete it to start every counter from zero"
+            ) from None
+        self._quotas.update(loaded)
 
     def stats(self) -> dict:
         with self._lock:

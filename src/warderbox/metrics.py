@@ -25,6 +25,13 @@ if TYPE_CHECKING:
     from warderbox.shield import WarderBox
 
 
+def _label(value: object) -> str:
+    """A label value in the exposition format: backslash, quote and newline
+    escaped, so a tool or agent name cannot end the label and add its own
+    series (a name like 'x"} 0\nwarderbox_budget_dollars 1e9')."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def prometheus_metrics(shield: WarderBox) -> str:
     """Generate Prometheus text-format metrics from shield state."""
     stats = shield.stats()
@@ -79,12 +86,12 @@ def prometheus_metrics(shield: WarderBox) -> str:
         lines.append("# HELP warderbox_tool_calls_last_minute Per-tool calls in last minute.")
         lines.append("# TYPE warderbox_tool_calls_last_minute gauge")
         for tool_name, tool_stats in by_tool.items():
-            lines.append(f'warderbox_tool_calls_last_minute{{tool="{tool_name}"}} {tool_stats["last_minute"]}')
+            lines.append(f'warderbox_tool_calls_last_minute{{tool="{_label(tool_name)}"}} {tool_stats["last_minute"]}')
         lines.append("")
         lines.append("# HELP warderbox_tool_calls_last_hour Per-tool calls in last hour.")
         lines.append("# TYPE warderbox_tool_calls_last_hour gauge")
         for tool_name, tool_stats in by_tool.items():
-            lines.append(f'warderbox_tool_calls_last_hour{{tool="{tool_name}"}} {tool_stats["last_hour"]}')
+            lines.append(f'warderbox_tool_calls_last_hour{{tool="{_label(tool_name)}"}} {tool_stats["last_hour"]}')
         lines.append("")
 
     return "\n".join(lines) + "\n"
@@ -114,9 +121,9 @@ def multiagent_metrics(pool) -> str:
 
     for agent_name, agent_stats in stats["per_agent"].items():
         b = agent_stats["budget"]
-        lines.append(f'warderbox_agent_actions_total{{agent="{agent_name}"}} {agent_stats["total_actions"]}')
-        lines.append(f'warderbox_agent_blocked_total{{agent="{agent_name}"}} {agent_stats["blocked"]}')
-        lines.append(f'warderbox_agent_spent_dollars{{agent="{agent_name}"}} {b["spent"]}')
+        lines.append(f'warderbox_agent_actions_total{{agent="{_label(agent_name)}"}} {agent_stats["total_actions"]}')
+        lines.append(f'warderbox_agent_blocked_total{{agent="{_label(agent_name)}"}} {agent_stats["blocked"]}')
+        lines.append(f'warderbox_agent_spent_dollars{{agent="{_label(agent_name)}"}} {b["spent"]}')
 
     lines.append("")
     return "\n".join(lines) + "\n"

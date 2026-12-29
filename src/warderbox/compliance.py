@@ -57,6 +57,14 @@ class AuditReport:
     # [{"hash", "entries", "blocked"}]. Entries logged before policies were
     # recorded are counted under hash None.
     policy_versions: list[dict] = field(default_factory=list)
+    # Whether the audit log the report was built from verifies:
+    # {"verified", "reason", "entries", "keyed"}. A report of a log that does
+    # not verify may describe actions that never happened.
+    integrity: dict = field(default_factory=dict)
+
+    @property
+    def verified(self) -> bool:
+        return bool(self.integrity.get("verified"))
 
     @property
     def block_rate(self) -> float:
@@ -76,6 +84,7 @@ class AuditReport:
             "=== WarderBox Audit Report ===",
             f"Generated: {self.generated_at}",
             f"Period: {self.period_start or 'all'} — {self.period_end or 'now'}",
+            self._integrity_line(),
             "",
             f"Total actions:    {self.total_actions}",
             f"Successful:       {self.successful_actions}",
@@ -111,6 +120,15 @@ class AuditReport:
 
         return "\n".join(lines)
 
+    def _integrity_line(self) -> str:
+        if self.verified:
+            kind = "keyed" if self.integrity.get("keyed") else "unkeyed"
+            return f"Integrity: verified ({self.integrity.get('entries', 0)} entries, {kind})"
+        return (
+            f"Integrity: NOT VERIFIED ({self.integrity.get('reason') or 'not checked'}); "
+            f"figures below may include altered or forged entries"
+        )
+
     def to_dict(self) -> dict:
         return {
             "generated_at": self.generated_at,
@@ -130,14 +148,39 @@ class AuditReport:
             "hourly_distribution": self.hourly_distribution,
             "anomalies": self.anomalies,
             "policy_versions": self.policy_versions,
+            "integrity": self.integrity,
         }
 
 
 class ComplianceReporter:
     """Generates audit reports from WarderBox SQLite logs."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        audit_key: str | bytes | None = None,
+        expected_head: dict | None = None,
+    ) -> None:
         self._db_path = db_path
+        self._audit_key = audit_key
+        self._expected_head = expected_head
+
+    def _integrity(self) -> dict:
+        """Verify the log the report is built from (the whole chain)."""
+        from warderbox.logger import ActionLogger, AuditKeyError
+
+        try:
+            logger = ActionLogger(self._db_path, audit_key=self._audit_key)
+        except AuditKeyError as e:
+            return {"verified": False, "reason": str(e), "entries": 0, "keyed": True}
+        try:
+            report = logger.verify_report(self._expected_head)
+        finally:
+            logger.close()
+        return {
+            "verified": report["ok"], "reason": report["reason"],
+            "entries": report["entries"], "keyed": report["keyed"],
+        }
 
     def generate_report(
         self,
@@ -157,9 +200,16 @@ class ComplianceReporter:
             conn.execute("ALTER TABLE actions ADD COLUMN policy_hash TEXT")
         conn.commit()
         try:
-            return self._build_report(conn, start, end)
+            report = self._build_report(conn, start, end)
         finally:
             conn.close()
+        report.integrity = self._integrity()
+        if not report.verified:
+            report.anomalies.insert(0, (
+                f"Audit log does not verify ({report.integrity['reason']}): "
+                f"this report may include altered or forged entries"
+            ))
+        return report
 
     def _build_report(
         self,
@@ -352,7 +402,8 @@ th {{ color: #8b949e; }}
 <body>
 <h1>WarderBox Audit Report</h1>
 <p>Generated: {esc(d['generated_at'])}<br>
-Period: {esc(d['period_start'] or 'all')} &mdash; {esc(d['period_end'] or 'now')}</p>
+Period: {esc(d['period_start'] or 'all')} &mdash; {esc(d['period_end'] or 'now')}<br>
+{esc(report._integrity_line())}</p>
 
 <div class="cards">
   <div class="card"><div class="value">{d['total_actions']}</div><div class="label">Total Actions</div></div>

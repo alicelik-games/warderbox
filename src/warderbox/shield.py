@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import json
+import math
 import os
 import threading
 import time
@@ -16,11 +18,11 @@ from typing import Any
 
 from warderbox.action import Action, ActionResult, RiskLevel
 from warderbox.approval import ApprovalManager
-from warderbox.budget import BudgetTracker
+from warderbox.budget import BudgetTracker, check_amount
 from warderbox.capabilities import CapabilityManager
 from warderbox.chaos import ChaosEngine, FaultType
 from warderbox.circuitbreaker import CircuitBreaker
-from warderbox.config import parse_config
+from warderbox.config import idempotency_from_config, parse_config, validate_config
 from warderbox.estimator import CostEstimator
 from warderbox.fallback import FallbackManager
 from warderbox.fingerprint import describe_policy, policy_hash, policy_text
@@ -97,6 +99,65 @@ def _canonicalize_args(
     if args:
         merged["args"] = list(args)
     return merged
+
+
+def _seal_args(args: tuple, kwargs: dict) -> str:
+    """A digest of everything the tool is about to receive.
+
+    Taken when the guards start and compared just before the tool runs: the
+    checks, and a human approving the call, saw these values, so the tool may
+    only run with them. Containers are read all the way down; other objects by
+    type and ``str()``, which is what the content rules check. An object
+    without a usable ``str()`` counts by its type and identity only.
+    """
+    digest = hashlib.sha256()
+    seen: set[int] = set()
+    stack: list[Any] = [kwargs, args]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _SealMark):
+            digest.update(item.token)
+            continue
+        kind = type(item)
+        digest.update(f"\x00{kind.__module__}.{kind.__qualname__}\x01".encode())
+        if item is None or isinstance(item, (bool, int, float, complex)):
+            digest.update(repr(item).encode())
+        elif isinstance(item, str):
+            digest.update(item.encode("utf-8", "surrogatepass"))
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            digest.update(bytes(item))
+        elif isinstance(item, (dict, list, tuple, set, frozenset)):
+            if id(item) in seen:
+                digest.update(f"cycle:{id(item)}".encode())
+                continue
+            seen.add(id(item))
+            children: list[Any] = []
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    children += [k, v]
+            else:
+                children = list(item)
+            stack.append(_SealMark(b"\x02end"))
+            stack.extend(reversed(children))
+            digest.update(f"len:{len(children)}".encode())
+        else:
+            try:
+                digest.update(str(item).encode("utf-8", "surrogatepass"))
+            except Exception:
+                digest.update(f"object:{id(item)}".encode())
+    return digest.hexdigest()
+
+
+class _SealMark:
+    __slots__ = ("token",)
+
+    def __init__(self, token: bytes):
+        self.token = token
+
+
+_ARGS_CHANGED = (
+    "Blocked: the call's arguments changed after they were checked"
+)
 
 
 def _config_audit_key(config: dict[str, Any]) -> str | None:
@@ -256,7 +317,15 @@ class WarderBox:
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> WarderBox:
-        """Create an WarderBox from a config dict."""
+        """Create an WarderBox from a config dict.
+
+        The dict is checked first (see :func:`warderbox.config.validate_config`):
+        unknown keys, wrong types and rules that would match every call raise
+        ValueError instead of being ignored.
+        """
+        issues = validate_config(config)
+        if issues:
+            raise ValueError("Invalid policy:\n  - " + "\n  - ".join(issues))
         parsed = parse_config(config)
 
         tool_limits = {}
@@ -285,6 +354,9 @@ class WarderBox:
         )
         for rule in parsed["extra_rules"]:
             instance._rules.add_rule(rule)
+        guard = idempotency_from_config(config.get("idempotency"))
+        if guard is not None:
+            instance.set_idempotency(guard)
 
         for wh in config.get("webhooks", []):
             instance._notifier.add_webhook(
@@ -401,6 +473,8 @@ class WarderBox:
         reversible: bool | None = None,
         actual_cost: Callable[[Any], float] | None = None,
     ) -> Callable:
+        check_amount(cost)
+
         def decorator(func: Callable) -> Callable:
             tool_name = func.__name__
 
@@ -466,15 +540,20 @@ class WarderBox:
         if not self._tracer:
             return None
         try:
-            return self._tracer.start_span(name, attributes=attributes)
+            return self._tracer.start_span(name, attributes=self._span_safe(attributes))
         except Exception:
             return None
+
+    def _span_safe(self, attributes: dict) -> dict:
+        """Span attributes with this shield's masking applied (custom
+        patterns included): traces are exported to other systems."""
+        return self._masker.mask(attributes) if self._masker else attributes
 
     def _end_span(self, span: Any, status: str, attributes: dict | None = None) -> None:
         if span is None or not self._tracer:
             return
         try:
-            for k, v in (attributes or {}).items():
+            for k, v in self._span_safe(attributes or {}).items():
                 span.set_attribute(k, v)
             self._tracer.end_span(span, status)
         except Exception:
@@ -486,6 +565,8 @@ class WarderBox:
         through the audit_log_error event and stats()."""
         if not self._logger:
             return
+        if result.agent is None and self._agent_name:
+            result.agent = self._agent_name
         try:
             self._logger.log(result)
         except Exception as e:
@@ -586,6 +667,8 @@ class WarderBox:
         reservations recorded in ``ctx``. Anything else is the final result."""
         if ctx.policy_hash is None:
             self._capture_policy(ctx)
+        if ctx.args_seal is None:
+            ctx.args_seal = _seal_args(ctx.args, ctx.kwargs)
         guard: Guard | None = None
         try:
             for guard in self._guards:
@@ -696,6 +779,8 @@ class WarderBox:
             route=route,
             # Decided under the same policy as the primary call.
             policy_hash=primary.policy_hash,
+            # Checked as the primary call's arguments were.
+            args_seal=primary.args_seal,
         )
         early = self._enter_guards(ctx)
         if early is not None:
@@ -721,6 +806,26 @@ class WarderBox:
             return False
         self._chaos.inject(fault, ctx.tool)
         return fault.fault_type is FaultType.CORRUPT_OUTPUT
+
+    def record_blocked(self, action: Action, reason: str) -> ActionResult:
+        """Record a call that was refused before reaching the guards, such as
+        a tool the model named that has no executor: it goes to the history,
+        the audit log and the ``action_blocked`` event like any blocked call."""
+        try:
+            action.risk = self._rules.evaluate(action)[0]
+        except Exception:
+            pass
+        ctx = CallContext(shield=self, action=action, tool=action.tool_name, cost=0.0)
+        self._capture_policy(ctx)
+        return self._blocked(ctx, reason, "action_blocked")
+
+    def _args_changed(self, ctx: CallContext) -> ActionResult | None:
+        """Block a call whose arguments changed while the guards ran (most
+        likely while it waited for a human), releasing what it reserved."""
+        if ctx.args_seal is None or _seal_args(ctx.args, ctx.kwargs) == ctx.args_seal:
+            return None
+        self._unwind(ctx)
+        return self._blocked(ctx, _ARGS_CHANGED, "action_blocked")
 
     def _begin_execution(self, ctx: CallContext) -> None:
         attributes = {"tool.name": ctx.tool, "tool.cost": ctx.cost}
@@ -791,7 +896,7 @@ class WarderBox:
             actual = float(fn(result.output))
         except Exception:
             return  # no usable report: the declared cost stands
-        if actual >= 0:
+        if math.isfinite(actual) and actual >= 0:
             result.cost = actual
             result.actual_cost = actual
             result.cost_source = "actual"
@@ -965,6 +1070,9 @@ class WarderBox:
     def _run_entered(
         self, ctx: CallContext, func: Callable, retry_policy: RetryPolicy | None
     ) -> ActionResult:
+        changed = self._args_changed(ctx)
+        if changed is not None:
+            return changed
         self._begin_execution(ctx)
         try:
             try:
@@ -1074,9 +1182,33 @@ class WarderBox:
             return False
 
         restore_fn = self._tool_states[tool_name]["restore"]
-        restore_fn(snap.state)
+        try:
+            restore_fn(snap.state)
+        except Exception as e:
+            self._log_rollback(snap, error=f"{type(e).__name__}: {e}")
+            raise
         snap.restored = True
+        self._log_rollback(snap)
         return True
+
+    def _log_rollback(self, snap: Any, error: str | None = None) -> None:
+        """Record a rollback in the audit log: restoring state is an action
+        too, and the log should show what was undone, and when."""
+        action = Action(
+            tool_name=f"rollback:{snap.tool_name}",
+            args={"action_id": snap.action_id, "snapshot_id": snap.id},
+        )
+        ctx = CallContext(shield=self, action=action, tool=action.tool_name, cost=0.0)
+        self._capture_policy(ctx)
+        result = self._make_result(
+            ctx, snapshot_id=snap.id,
+            output=None if error else "restored", error=error,
+        )
+        self._log(result)
+        self._notifier.emit("action_rolled_back", {
+            "tool": snap.tool_name, "action_id": snap.action_id,
+            "snapshot_id": snap.id, "ok": error is None,
+        })
 
     # -- History --
 

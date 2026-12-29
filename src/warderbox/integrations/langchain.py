@@ -17,12 +17,16 @@ Usage:
         cost=0.05,
     )
 
-    # Use in a LangChain agent
-    agent = initialize_agent(tools=[safe_tool], ...)
+    # LangChain agents need real BaseTool objects (langchain-core installed):
+    agent = create_agent(model, tools=[safe_tool.as_langchain_tool()])
+
+    # Or wrap tools you already have; their argument schemas are kept:
+    safe_tools = [t.as_langchain_tool() for t in shield_langchain_tools(shield, tools)]
 """
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import Callable
 from typing import Any
@@ -58,12 +62,16 @@ class ShieldedTool:
         cost: float = 0.0,
         snapshot_state: Callable[[], Any] | None = None,
         restore_state: Callable[[Any], None] | None = None,
+        args_schema: Any = None,
     ) -> None:
         self.shield = shield
         self.name = name
         self.func = func
         self.description = description
         self.cost = cost
+        # The input schema LangChain shows the model; inferred from *func*
+        # when not given.
+        self.args_schema = args_schema
 
         if snapshot_state and restore_state:
             self.shield._tool_states[name] = {
@@ -101,8 +109,54 @@ class ShieldedTool:
     # LangChain compatibility
     _run = run
 
+    def invoke(self, tool_input: Any, config: Any = None, **kwargs: Any) -> str:
+        """The Runnable entry point: a dict, a string, or a LangChain tool
+        call ``{"name", "args", "id", "type": "tool_call"}``."""
+        if isinstance(tool_input, dict) and tool_input.get("type") == "tool_call":
+            tool_input = tool_input.get("args", {})
+        return self.run(tool_input)
+
+    async def ainvoke(self, tool_input: Any, config: Any = None, **kwargs: Any) -> str:
+        import asyncio
+
+        return await asyncio.to_thread(self.invoke, tool_input)
+
+    def as_langchain_tool(self) -> Any:
+        """A real ``langchain_core`` tool whose every call goes through the
+        shield: what LangChain and LangGraph agents accept. Needs
+        ``pip install warderbox[langchain]``."""
+        try:
+            from langchain_core.tools import StructuredTool
+        except ImportError as e:
+            raise ImportError(
+                "as_langchain_tool() needs langchain-core: pip install warderbox[langchain]"
+            ) from e
+
+        def call(**kwargs: Any) -> str:
+            return self.run(kwargs)
+
+        options: dict[str, Any] = {
+            "name": self.name,
+            "description": self.description or self.name,
+        }
+        if self.args_schema is not None:
+            options["args_schema"] = self.args_schema
+        elif _signature(self.func) is not None:
+            # Copy the signature so LangChain infers the same schema.
+            call = functools.wraps(self.func)(call)
+        return StructuredTool.from_function(func=call, **options)
+
     def __repr__(self) -> str:
         return f"ShieldedTool(name={self.name!r}, cost={self.cost})"
+
+
+def _invoker(tool: Any) -> Callable[..., Any]:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        if kwargs:
+            return tool.invoke(kwargs)
+        return tool.invoke(args[0] if args else {})
+
+    return call
 
 
 def shield_langchain_tools(
@@ -127,7 +181,12 @@ def shield_langchain_tools(
     for tool in tools:
         name = getattr(tool, "name", str(tool))
         description = getattr(tool, "description", "")
-        func = getattr(tool, "_run", getattr(tool, "run", None))
+        if callable(getattr(tool, "invoke", None)):
+            # Current LangChain tools: invoke() validates the input and runs
+            # callbacks; _run() needs a config and is not meant to be called.
+            func = _invoker(tool)
+        else:
+            func = getattr(tool, "_run", getattr(tool, "run", None))
 
         if func is None:
             continue
@@ -139,6 +198,7 @@ def shield_langchain_tools(
                 func=func,
                 description=description,
                 cost=cost_map.get(name, 0.0),
+                args_schema=getattr(tool, "args_schema", None),
             )
         )
 

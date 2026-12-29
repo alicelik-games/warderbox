@@ -49,7 +49,7 @@ all = [
     "sqlglot>=20.0",
     "redis>=4.5",
 ]
-dev = ["pytest>=7.0", "ruff>=0.1", "sqlglot>=20.0", "redis>=4.5", "fakeredis[lua]>=2.20"]
+dev = ["pytest>=7.0", "ruff>=0.1", "sqlglot>=20.0", "redis>=4.5", "fakeredis[lua]>=2.20", "langchain-core>=0.1"]
 
 [project.scripts]
 warderbox = "warderbox.cli:main"

@@ -29,12 +29,13 @@ Usage:
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 from typing import Any
 
 from warderbox.action import Action
 from warderbox.integrations._messages import model_safe_error
-from warderbox.shield import WarderBox
+from warderbox.shield import WarderBox, _canonicalize_args
 
 
 def shield_autogen_functions(
@@ -64,11 +65,18 @@ def _wrap_function(
     func: Callable,
     cost: float,
 ) -> Callable:
+    try:
+        sig: inspect.Signature | None = inspect.signature(func)
+    except (ValueError, TypeError):
+        sig = None
+
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> str:
+        # Every argument the function receives, under its parameter name, so
+        # positional values are checked even when keywords are passed too.
         action = Action(
             tool_name=name,
-            args=kwargs if kwargs else {"args": list(args)},
+            args=_canonicalize_args(sig, args, kwargs),
             cost=cost,
         )
 

@@ -122,6 +122,15 @@ from warderbox import load_policy
 shield = load_policy("policy.json")
 ```
 
+Loading refuses a policy with unknown keys (`budjet`, `rule`), values of the
+wrong type, unknown webhook events or a rule whose `match` is empty or
+misspelled, and names the likely intended key. `warderbox validate policy.json`
+lists every problem. Protect tools from running twice with:
+
+```json
+"idempotency": {"ttl": 3600, "tools": {"process_payment": {"ttl": 86400}, "send_email": {}}}
+```
+
 ### Multi-Agent Support
 
 ```python
@@ -135,6 +144,10 @@ reviewer = pool.register("reviewer", budget=1.00, mode="test")
 pool.stats()        # Aggregated view across all agents
 pool.over_budget()  # ["researcher"] if over budget
 ```
+
+Agents that share one audit log are told apart: every entry records the
+agent's name (`agent`, covered by the entry's hash), and
+`ActionLogger.query(agent="coder")` filters by it.
 
 ### Rate Limiting
 
@@ -263,12 +276,19 @@ caps = CapabilityManager()  # fail-closed by default: unknown agents are denied
 caps.grant("researcher", allow=["search", "read_file"])
 caps.grant("intern_bot", deny=["delete_record", "send_email"])
 caps.add_constraint("coder", "run_sql", args_deny=["DROP", "TRUNCATE"])
+# A constraint never widens access: "coder" may use run_sql (within the
+# constraint) and nothing else until a grant() names more tools.
 
 # The shield must know which agent it represents so capabilities apply.
 shield = WarderBox(budget=5.00, agent_name="researcher")
 shield.set_capabilities(caps)
 # (AgentPool.register sets agent_name automatically for each agent.)
 # For a permissive setup, use CapabilityManager(fail_closed=False).
+
+# Office hours: hours run from the start up to (not including) the end, so
+# (9, 17) is 09:00-16:59; days are inclusive, 0 = Monday. Both may wrap,
+# e.g. hours (22, 6) for overnight jobs.
+caps.grant("reporter", allow=["send_report"], schedule={"hours": (9, 17), "days": (0, 4)})
 ```
 
 ### Compliance & Audit Reports
@@ -276,12 +296,17 @@ shield.set_capabilities(caps)
 ```python
 from warderbox import ComplianceReporter
 
-reporter = ComplianceReporter(db_path="audit.db")
+reporter = ComplianceReporter(db_path="audit.db")  # audit_key= for a keyed log
 report = reporter.generate_report(start="2026-01-01", end="2026-12-31")
+report.verified                # False if the log's hash chain does not verify
 print(report.summary)          # Text summary with anomaly detection
 reporter.export_json("audit.json")
 html = reporter.to_html()      # Full HTML report
 ```
+
+Every report states whether the audit log it was built from verifies. A log
+that does not verify is reported as NOT VERIFIED, first among the anomalies,
+since its figures may include altered or forged entries.
 
 Reports are evidence you can use in SOC 2, GDPR or internal audit work.
 Generating them does not make a system compliant or certified.
@@ -419,6 +444,10 @@ tracer.export_json("traces.json")  # JSON export
 tracer.export_otlp()               # OTLP-compatible dict
 ```
 
+Span attributes and events are masked like audit entries (error messages
+included), since traces go to other systems. `Tracer(masker=...)` adds your own
+patterns; `Tracer(mask=False)` keeps raw values.
+
 ### Cost Forecasting
 
 ```python
@@ -464,6 +493,11 @@ warderbox --db audit.db dashboard --port 8080
 ```
 
 Real-time web UI with 5 tabs: Overview, FinOps, Estimation, Routing, and Alerts.
+
+It listens on 127.0.0.1 and answers only requests addressed to `localhost` or an
+IP address, so a web page you visit cannot read your audit data by pointing its
+own domain at your machine (DNS rebinding). To open it under another name, list
+that name: `start_dashboard(shield, allowed_hosts=["warderbox.lan"])`.
 
 ### Smart Model Routing (FinOps)
 
@@ -571,6 +605,12 @@ report = replayer.replay_all(shield)
 print(f"Match rate: {report.success_rate:.0%}")
 ```
 
+Replay runs real tools, so it refuses a log that does not verify
+(`ReplayIntegrityError`; pass `audit_key=` for a keyed log and `expected_head=`
+if you keep an anchor), replays oldest first, re-checks calls that were blocked
+without ever running them, and skips calls whose arguments were masked in the
+log (`report.skipped_reasons` says why).
+
 ### Execution Timeout
 
 ```python
@@ -598,10 +638,16 @@ TimeoutPolicy(default_seconds=30, isolation="process")
 TimeoutPolicy(default_seconds=30, process_tools={"run_migration"})
 ```
 
-The tool then runs in a forked child that is terminated at the deadline. That
-requires `fork` (not Windows) and a picklable return value. In-memory changes
+The tool then runs in a forked child that is terminated at the deadline,
+together with any processes it started (the child leads its own process
+group). A program that moves itself to a new session on purpose escapes that
+kill. Process isolation requires `fork` (not Windows) and a picklable return
+value. In-memory changes
 the tool makes stay in the child, and anything it already sent to an external
 system cannot be recalled.
+
+Deadlines must be a finite number of seconds above zero: `0`, negative
+values and NaN are refused instead of quietly meaning "the default".
 
 ### Idempotency Guard
 
@@ -611,7 +657,7 @@ from warderbox import WarderBox, IdempotencyGuard
 shield = WarderBox(budget=5.00)
 guard = IdempotencyGuard(default_ttl=3600)
 guard.add_protected_tool("send_email")
-guard.add_protected_tool("process_payment")
+guard.add_protected_tool("process_payment", ttl=86400)  # remembered for a day
 shield.set_idempotency(guard)
 
 @shield.tool(cost=0.01)
@@ -662,6 +708,10 @@ qm.set_quota("global", QuotaPeriod.DAILY, 5000)
 shield.set_quota(qm)
 ```
 
+With `QuotaManager(persist_path=...)` the counts are written atomically. A
+missing file starts empty; a damaged one stops startup with an error rather
+than silently resetting every count to zero.
+
 ### Async Support
 
 ```python
@@ -693,8 +743,9 @@ middleware = OpenAIShieldMiddleware(shield=shield, executors={...})
 from warderbox.integrations.anthropic_sdk import AnthropicShieldMiddleware
 middleware = AnthropicShieldMiddleware(shield=shield, executors={...})
 
-# LangChain
+# LangChain: as_langchain_tool() gives the real BaseTool agents expect
 from warderbox.integrations.langchain import shield_langchain_tools
+safe_tools = [t.as_langchain_tool() for t in shield_langchain_tools(shield, tools)]
 
 # CrewAI
 from warderbox.integrations.crewai import shield_crewai_tools
@@ -709,10 +760,16 @@ from warderbox.integrations.autogen import shield_autogen_functions
 warderbox stats                    # Action statistics
 warderbox logs                     # View action log
 warderbox logs --blocked           # Only blocked actions
+warderbox verify                   # Check the hash chain (exit 1 if it fails)
+warderbox verify --anchor head.json  # ...and that it matches a saved audit_head()
 warderbox export audit.json        # Export to JSON
 warderbox validate policy.json     # Validate a policy file
 warderbox dashboard --port 8080    # Start web dashboard
 ```
+
+For a keyed log, set `WARDERBOX_AUDIT_KEY`. `stats`, `logs` and `dashboard`
+print a warning when the log does not verify, and text from the log is shown
+with control characters escaped, so a logged value cannot rewrite the terminal.
 
 ## Risk Levels
 
@@ -835,6 +892,10 @@ change.
 `restore_state` callbacks. It cannot undo an email already sent, a payment
 captured, or a remote API write unless the tool provides a compensating
 restore function.
+
+Each rollback is itself recorded in the audit log (as `rollback:<tool>`, with
+the undone action's id, and the error if the restore failed) and emits the
+`action_rolled_back` event.
 
 ## Stats
 

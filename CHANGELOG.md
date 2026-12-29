@@ -9,10 +9,56 @@ All notable changes to WarderBox are documented here.
 - `ApprovalResult.notify_error`: set when the `on_approval_request` callback raised
 - **Opt-in approval for CRITICAL calls** (`approval.py`, `guards.py`): `require_approval(tool, allow_critical=True)` sends CRITICAL calls to that one tool to a person instead of blocking them. They run only when approved with an approver name; denial, timeout, a missing approver name or no approval manager still block them. Not combinable with `escalate_to`; never enabled by `require_approval_for_risk()`; covered by the policy fingerprint. A fallback route runs only if its tool is opted in too. Without the opt-in, nothing changes: CRITICAL is blocked as before. `ApprovalManager.allows_critical()`
 
+- `start_dashboard(..., allowed_hosts=[...])`: extra hostnames the dashboard answers to
+- `idempotency:` section in policy files (`ttl`, `tools` as a list or with a `ttl` per tool). `IdempotencyGuard.ttl_for()`
+- `validate_config()` in `warderbox.config`; `ActionReplayer(audit_key=, expected_head=)`, `ReplayIntegrityError`, `ReplayReport.skipped_reasons`; `Tracer(masker=, mask=)`; `budget.check_amount()`
+- **`warderbox verify`** (CLI): checks the audit log's hash chain, with `WARDERBOX_AUDIT_KEY` for keyed logs and `--anchor` for a saved `audit_head()`. Exits 1 if it does not verify
+- **Integrity in compliance reports**: `AuditReport.integrity` / `.verified`; summary, JSON and HTML state whether the log verifies, and a log that does not is listed first among the anomalies. `ComplianceReporter(db_path, audit_key=, expected_head=)`
+- **Agent name in the audit log**: shields that belong to an agent (`AgentPool`, `agent_name=`) record it on every entry (`agent` column, `ActionResult.agent`, covered by the hash). `ActionLogger.query(agent=)`
+- **Rollbacks are audited**: each `rollback()` is logged as `rollback:<tool>` (with the error if the restore failed) and emits the new `action_rolled_back` event
+- **LangChain**: `ShieldedTool.as_langchain_tool()` returns a real `langchain_core` tool (what LangChain and LangGraph agents accept) whose calls go through the shield; `ShieldedTool.invoke()` / `ainvoke()`; wrapped tools keep their `args_schema`
+- `WarderBox.record_blocked(action, reason)`: records a call refused before the guards (history, audit log, `action_blocked` event)
+- `ApprovalManager(max_history=10_000)`
+
+### Security
+Fixes from an internal review; each has a test that fails without it.
+- **AutoGen adapter**: positional arguments were not checked when keyword arguments were also passed, so `run_sql("DROP TABLE users", dry_run=False)` ran. Arguments are now bound to the function's parameter names, as in the other adapters
+- **Audit log**: a row inserted without a hash was taken for history from before the hash chain and passed `verify_audit()`, even keyed and anchored. The log now records how many such rows it had when the chain started and rejects any other. Logs from earlier releases record the count on first open; only rows stored before the first hashed row count. `audit_head()` includes it as `legacy`
+- **Arguments changed after the check**: the tool received the same objects that were checked, so changing them while a call waited for approval (or while the guards ran) ran the changed call. The arguments are now sealed when the checks start, and a call whose arguments differ when it is about to run is blocked, with its reservations released. Tools may still change their own arguments while they run
+- **Destructive SQL outside SQL fields** (e.g. a shell `cmd`): statements split by `--` or `#` comments, MySQL `/*! ... */` executable comments and T-SQL `DELETE table` without `FROM` (or with `TOP (n)`) are rated CRITICAL. Ordinary prose is not affected
+- **Large SQL fields** (over 256k characters): statements split by `--` or `#` comments are rated CRITICAL
+- **Deep nesting**: values nested more than 32 levels deep were not checked at all; arguments are now read at any depth
+- **Capabilities**: under `fail_closed`, `add_constraint()` for an agent with no grant allowed that agent every tool. It now allows only the constrained tool
+- **Budget**: a NaN or negative cost, a NaN, negative or infinite budget, or such an amount passed to `reconcile_cost()` switched the limit off for good. They are now refused: at decoration time for `@shield.tool(cost=)`, and a call carrying one is blocked. An infinite actual-cost report is ignored like a NaN one; the declared cost stands
+- **Policy files**: unknown keys and misspellings were ignored, so `rule:` loaded no rules and `budjet:` no budget, and a misspelled `match` key made a rule apply to every call. Loading (and `WarderBox.from_config()`) now refuses unknown keys, wrong types, non-positive rate limits, unknown webhook events and empty or invalid matches, and suggests the intended key
+- **Idempotency**: `add_protected_tool(tool, ttl=)` ignored `ttl`, so a payment meant to be remembered for a day could run again after an hour. The per-tool window now applies; TTLs must be finite and above zero. Protected tools and their TTLs are now part of the policy fingerprint, so a pinned policy blocks calls after protection is removed
+- **Masking**: secrets inside longer names (`aws_secret_access_key=`, `db_password=`, `PGPASSWORD=`), JSON written in a string (`{"password": "..."}`, also escaped), `pass=`, Azure `AccountKey=` / `SharedAccessKey=` and `credentials=` are masked. Quotes are kept, so masked JSON stays JSON. Words such as `max_tokens` or `passed` are not affected
+- **Tracing**: span attributes and events, tool error messages included, were exported unmasked. They are now masked with the shield's masker and by the `Tracer` itself
+- **Replay**: re-ran entries without verifying the log (so a forged entry would run), newest first, re-ran calls the log recorded as blocked (a loosened policy would execute them) and ran masked arguments. It now verifies first, replays oldest first, re-checks blocked calls without running them, and skips masked ones
+- **SQL tautologies**: `WHERE 1 = 1`, `WHERE 'a' = 'a'`, `WHERE 2 > 1` and similar constant comparisons made a `DELETE` or `UPDATE` look filtered; they now count as matching every row. An `UPDATE` whose only condition is `col IS NOT NULL`, `col > 0`, `col >= 0` or a negative bound (alone or after `OR`) is rated HIGH too, since it usually touches every row; with an `AND` beside it, it stays a filter
+- **Bulk operations**: `count` / `limit` given as a float or numeric string (`"5000"`), and lists of over 100 items under item-like keys (`ids`, `recipients`, `rows`, ...), are now seen as bulk
+- **UTF-16 bytes**: arguments passed as UTF-16 bytes (as SQL Server drivers send) were not read by the rules; they are now decoded as UTF-8 and, when they look like it, UTF-16
+- **Capabilities**: `args_deny` / `args_require` only searched the arguments' `repr`, so an escaped or nested value could slip past; they now also search every argument text the rules read. A NaN cost passed the `max_cost` check; it no longer does. Schedules: the end hour was inclusive, so `(9, 17)` allowed 17:59; it is now exclusive, as the message says. Hours and days may wrap (e.g. `(22, 6)`), and malformed schedules are refused at `grant()`
+- **Execution timeout (process isolation)**: only the forked child was killed, so programs it started kept running after the deadline. The child now leads its own process group and the whole group is stopped. `timeout_override=0` and a `0` timeout meant "the default"; zero, negative and NaN deadlines are now refused
+- **Quota persistence**: the state file was written in place, so a crash could leave it half-written, and a damaged file was silently read as empty, resetting every count. Writes are now atomic, a failed save undoes the reservation, and a damaged file stops startup with an error
+- **Rate limiting**: local windows used the wall clock, so setting the system clock (or an NTP jump) could empty them. They now use the monotonic clock. Shared backends are unchanged
+- **CLI and reports**: `logs`, `stats`, `dashboard` and compliance reports used an audit log without checking it. They now say when it does not verify. Log text printed by the CLI could carry terminal escape sequences (rewrite or clear the screen, fake lines); control characters are now shown escaped
+- **Unknown tools in the Anthropic and OpenAI adapters**: a tool the model named but the app does not have was refused without a trace. It is now recorded like any blocked call (history, audit log, `action_blocked`)
+- **Prometheus metrics**: tool and agent names were written into labels unescaped, so a crafted name could add or overwrite series. Label values are now escaped
+- **Approval history**: kept every decision in memory forever. It now keeps the most recent `max_history`; `stats()` still counts all of them
+- **Dashboard**: requests whose `Host` is not `localhost`, an IP address or a listed name get 403, which stops DNS rebinding. Responses also send `Content-Security-Policy`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`
+
 ### Changed
+- `examples/policy.json` names the tool its `idempotency` section protects; before, that section was ignored
 - A failing `on_approval_request` callback is no longer silent: the request still waits for an answer, and a denial or timeout that follows names the failure in its reason
 - A decision made with `approve()` or `deny()` now carries the tool name
 - Audit databases gain an `approval` column on first open; older entries keep verifying. Entries with an approval record do not verify under 0.3.9 or earlier
+- Audit databases also gain an `agent` column; entries written by a named agent do not verify under 0.3.9 or earlier
+- `shield_langchain_tools()` calls the wrapped tool's `invoke()`; with langchain-core 0.2 and later it failed on every call (`_run()` needs a `config`)
+- `ApprovalManager(auto_approve_low_risk=...)` never did anything (tools named in `require_approval()` always ask a person); passing it now raises a `DeprecationWarning`
+- `ApprovalManager.history` holds the most recent decisions, not all of them
+- `UPDATE ... WHERE deleted_at IS NOT NULL` and similar lone conditions now go to HIGH (approval, if configured) even when they are real filters; add the narrowing condition with `AND`, or mark the tool's risk explicitly
+- `langchain-core` is in the `dev` extra so CI runs the LangChain tests. `pip install warderbox` still installs no dependencies
 
 ## [0.3.9] - 2026-12-22
 

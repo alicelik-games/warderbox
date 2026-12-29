@@ -23,6 +23,13 @@ from dataclasses import dataclass
 from warderbox.state import StateBackend, StateBackendError
 
 
+def _now() -> float:
+    """Local windows use the monotonic clock: setting the system clock back
+    (by hand or by NTP) must not empty a window. Shared backends keep wall
+    time, which every worker can compare."""
+    return time.monotonic()
+
+
 @dataclass
 class ToolLimit:
     """Rate limit for a specific tool."""
@@ -51,11 +58,11 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def _prune(self, stamps: list[float], window: float) -> list[float]:
-        cutoff = time.time() - window
+        cutoff = _now() - window
         return [t for t in stamps if t > cutoff]
 
     def _count_in_window(self, stamps: list[float], window: float) -> int:
-        cutoff = time.time() - window
+        cutoff = _now() - window
         return sum(1 for t in stamps if t > cutoff)
 
     _GLOBAL_KEY = "__global__"
@@ -169,7 +176,7 @@ class RateLimiter:
             self._record_locked(tool_name)
 
     def _record_locked(self, tool_name: str) -> None:
-        now = time.time()
+        now = _now()
         self._timestamps.append(now)
         if tool_name not in self._tool_timestamps:
             self._tool_timestamps[tool_name] = []

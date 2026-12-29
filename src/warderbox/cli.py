@@ -9,20 +9,42 @@ import sys
 from warderbox.logger import ActionLogger, AuditKeyError
 from warderbox.policy import validate_policy
 
+_CONTROL = {i: f"\\x{i:02x}" for i in [*range(0x20), *range(0x7F, 0xA0)]}
+_CONTROL.update({ord("\n"): "\\n", ord("\t"): "\\t", ord("\r"): "\\r"})
+
+
+def _safe(value: object) -> str:
+    """Text from the log, with control characters shown as escapes: an entry
+    must not be able to move the cursor, recolor or rewrite the terminal."""
+    return str(value).translate(_CONTROL)
+
+
+def _warn_unverified(logger: ActionLogger) -> None:
+    report = logger.verify_report()
+    if not report["ok"]:
+        print(
+            f"WARNING: audit log does not verify ({_safe(report['reason'])}); "
+            f"entries shown may be altered or forged. Run 'warderbox verify'.",
+            file=sys.stderr,
+        )
+
 
 def cmd_stats(args: argparse.Namespace) -> None:
     logger = ActionLogger(args.db)
+    _warn_unverified(logger)
     s = logger.stats()
     print(f"Total actions:  {s['total']}")
     print(f"Blocked:        {s['blocked']}")
     print(f"Errors:         {s['errors']}")
     print(f"Total cost:     ${s['total_cost']:.2f}")
+    # json.dumps already escapes control characters.
     print(f"Top tools:      {json.dumps(s['by_tool'], indent=2)}")
     logger.close()
 
 
 def cmd_logs(args: argparse.Namespace) -> None:
     logger = ActionLogger(args.db)
+    _warn_unverified(logger)
     rows = logger.query(
         tool_name=args.tool,
         blocked_only=args.blocked,
@@ -32,15 +54,36 @@ def cmd_logs(args: argparse.Namespace) -> None:
         status = "BLOCKED" if row["blocked"] else "OK"
         risk = row.get("risk", "?")
         cost = row.get("cost", 0)
-        tool = row["tool_name"]
+        tool = _safe(row["tool_name"])
         if row.get("fallback_tool"):
-            tool = f"{tool} -> {row['fallback_tool']}"
-        print(f"[{status}] {tool} | risk={risk} cost=${cost:.2f} | {row['args'][:80]}")
+            tool = f"{tool} -> {_safe(row['fallback_tool'])}"
+        args_text = _safe((row["args"] or "")[:80])
+        print(f"[{status}] {tool} | risk={_safe(risk)} cost=${cost:.2f} | {args_text}")
         if row.get("block_reason"):
-            print(f"         reason: {row['block_reason']}")
+            print(f"         reason: {_safe(row['block_reason'])}")
         if row.get("error"):
-            print(f"         error: {row['error']}")
+            print(f"         error: {_safe(row['error'])}")
     logger.close()
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    """Exit 0 if the audit log verifies, 1 if it does not."""
+    anchor = None
+    if args.anchor:
+        with open(args.anchor) as f:
+            anchor = json.load(f)
+    logger = ActionLogger(args.db)
+    try:
+        report = logger.verify_report(anchor)
+    finally:
+        logger.close()
+    kind = "keyed" if report["keyed"] else "unkeyed"
+    if report["ok"]:
+        extra = ", matches the anchor" if anchor else ""
+        print(f"OK: {report['entries']} entries verify ({kind}{extra})")
+        return
+    print(f"FAILED: {_safe(report['reason'])} ({kind})", file=sys.stderr)
+    sys.exit(1)
 
 
 def cmd_export(args: argparse.Namespace) -> None:
@@ -94,6 +137,8 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
     # keyless read is safe even when the producer used an audit key.
     shield = WarderBox(db_path=args.db, require_audit_key=False)
     loaded = shield.load_history_from_db()
+    if shield._logger is not None:
+        _warn_unverified(shield._logger)
 
     print(f"WarderBox Dashboard: http://127.0.0.1:{args.port} ({loaded} actions from {args.db})")
     start_dashboard(shield, port=args.port, background=False)
@@ -114,6 +159,13 @@ def main() -> None:
     logs_p.add_argument("--tool", help="Filter by tool name")
     logs_p.add_argument("--blocked", action="store_true", help="Show only blocked actions")
     logs_p.add_argument("--limit", type=int, default=50, help="Max rows to show")
+
+    verify_p = sub.add_parser(
+        "verify", help="Check the audit log's hash chain (key from WARDERBOX_AUDIT_KEY)"
+    )
+    verify_p.add_argument(
+        "--anchor", metavar="FILE", help="JSON from audit_head() saved outside the agent's reach"
+    )
 
     export_p = sub.add_parser("export", help="Export logs to JSON")
     export_p.add_argument("output", help="Output JSON file path")
@@ -146,6 +198,7 @@ def _run(args: argparse.Namespace) -> None:
     commands = {
         "stats": cmd_stats,
         "logs": cmd_logs,
+        "verify": cmd_verify,
         "export": cmd_export,
         "policies": cmd_policies,
         "validate": cmd_validate,

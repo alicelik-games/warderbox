@@ -29,6 +29,9 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
+
+from warderbox.masking import DataMasker
 
 
 def _new_id(length: int = 16) -> str:
@@ -46,6 +49,11 @@ class Span:
     status: str = "unset"
     attributes: dict = field(default_factory=dict)
     events: list[dict] = field(default_factory=list)
+    # Set by the Tracer that made the span: masks what is written to it.
+    masker: DataMasker | None = field(default=None, repr=False, compare=False)
+
+    def _masked(self, value: Any) -> Any:
+        return self.masker.mask(value) if self.masker is not None else value
 
     @property
     def duration_ms(self) -> float:
@@ -54,13 +62,13 @@ class Span:
         return 0.0
 
     def set_attribute(self, key: str, value) -> None:
-        self.attributes[key] = value
+        self.attributes[key] = self._masked(value)
 
     def add_event(self, name: str, attributes: dict | None = None) -> None:
         self.events.append({
             "name": name,
             "timestamp": time.time(),
-            "attributes": attributes or {},
+            "attributes": self._masked(attributes or {}),
         })
 
     def to_dict(self) -> dict:
@@ -79,11 +87,18 @@ class Span:
 
 
 class Tracer:
-    """Lightweight tracing system for agent actions."""
+    """Lightweight tracing system for agent actions.
+
+    Spans are meant to leave the process, so string values written to them
+    are masked like audit entries (see :class:`warderbox.masking.DataMasker`).
+    Pass ``masker=`` for custom patterns, or ``mask=False`` to keep raw values.
+    """
 
     def __init__(
-        self, service_name: str = "warderbox", max_spans: int = 100_000
+        self, service_name: str = "warderbox", max_spans: int = 100_000,
+        masker: DataMasker | None = None, mask: bool = True,
     ) -> None:
+        self._masker = (masker or DataMasker()) if mask else None
         self._service_name = service_name
         self._spans: deque[Span] = deque(maxlen=max_spans)
         self._active_trace_id: str | None = None
@@ -103,8 +118,10 @@ class Tracer:
             span_id=_new_id(16),
             parent_span_id=parent_span_id,
             start_time=time.time(),
-            attributes=attributes or {},
+            masker=self._masker,
         )
+        for key, value in (attributes or {}).items():
+            s.set_attribute(key, value)
         s.set_attribute("service.name", self._service_name)
         with self._lock:
             self._spans.append(s)

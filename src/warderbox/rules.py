@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -58,6 +59,56 @@ _TAUTOLOGY_RE = re.compile(
     r"|([\w.]{1,128})\s*(?:=|<=|>=)\s*\1)\s*\)*\s*(?=$|;|\bOR\b)",
     _FLAGS,
 )
+# A comparison of two constants ("WHERE 1 <> 0", "OR 2 > 1"): evaluated, since
+# only some are always true.
+_LITERAL = r"(-?\d+(?:\.\d+)?|'[^']*')"
+_CONSTANT_COMPARISON_RE = re.compile(
+    rf"\b(?:WHERE|OR)\s+\(*\s*{_LITERAL}\s*(<>|!=|<=|>=|==|=|<|>)\s*{_LITERAL}"
+    r"\s*\)*\s*(?=$|;|\bOR\b)",
+    _FLAGS,
+)
+# A lone "col IS NOT NULL" or "col > 0" (also ">= 0", a negative bound, or
+# "0 < col") usually matches every row: ids and counters are positive and set.
+# It can be a real filter, so it only raises the call to HIGH (approval), and
+# any AND beside it counts as a filter.
+_NON_POSITIVE = r"(?:-\s*\d+(?:\.\d+)?|0+(?:\.0+)?)(?![\w.])"
+_BROAD_FILTER_RE = re.compile(
+    r"\b(?:WHERE|OR)\s+\(*\s*(?:"
+    r"[A-Za-z_][\w.]{0,127}\s+IS\s+NOT\s+NULL"
+    rf"|[A-Za-z_][\w.]{{0,127}}\s*>=?\s*{_NON_POSITIVE}"
+    rf"|{_NON_POSITIVE}\s*<=?\s*[A-Za-z_][\w.]{{0,127}}"
+    r")\s*\)*\s*(?=$|;|\bOR\b)",
+    _FLAGS,
+)
+_COMPARE = {
+    "=": lambda a, b: a == b, "==": lambda a, b: a == b,
+    "<>": lambda a, b: a != b, "!=": lambda a, b: a != b,
+    "<": lambda a, b: a < b, ">": lambda a, b: a > b,
+    "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b,
+}
+
+
+def _always_true(left: str, op: str, right: str) -> bool:
+    left_text, right_text = left.startswith("'"), right.startswith("'")
+    if left_text != right_text:
+        return True  # a number against text: dialect-dependent, assume it matches
+    if left_text:
+        a, b = left[1:-1], right[1:-1]
+        if not a and not b:
+            # Possibly literals blanked by sanitizing: their values are unknown.
+            return True
+        return _COMPARE[op](a, b)
+    return _COMPARE[op](float(left), float(right))
+
+
+def _matches_every_row(stmt: str) -> bool:
+    """Whether the WHERE of *stmt* filters nothing (a tautology)."""
+    if _TAUTOLOGY_RE.search(stmt) or _BROAD_FILTER_RE.search(stmt):
+        return True
+    return any(
+        _always_true(m.group(1), m.group(2), m.group(3))
+        for m in _CONSTANT_COMPARISON_RE.finditer(stmt)
+    )
 
 # Outside a known SQL field, text that reads as a statement counts wherever it
 # appears, so `psql -c 'DELETE FROM users'` and `echo DROP TABLE x | mysql` are
@@ -79,10 +130,19 @@ _SHAPED_TRUNCATE_RE = re.compile(
     rf"|\bTRUNCATE\s+(?:ONLY\s+)?{_IDENT}(?:\s*,\s*{_IDENT})*{_END}",
     _FLAGS,
 )
+# T-SQL: DELETE TOP (10) [FROM] t
+_TOP = r"(?:TOP\s*\(?\s*\d+\s*\)?\s*(?:PERCENT\s+)?)?"
 _SHAPED_DELETE_RE = re.compile(
-    r"\bDELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*"
+    rf"\bDELETE\s+{_TOP}(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*"
     rf"(?:{_IDENT}\s+)?FROM\s+(?:ONLY\s+)?{_IDENT}"
     rf"(?:{_END}|\s+(?:AS\s+)?\w+\s+(?=\b{_CLAUSE}\b))",
+    _FLAGS,
+)
+# T-SQL also accepts DELETE without FROM ("DELETE users WHERE id = 1"). As
+# English that reads "delete users where ...", so it only counts where a
+# statement starts (start of text, after ; or a quote, or psql -c).
+_SHAPED_DELETE_BARE_RE = re.compile(
+    rf"{_ANCHOR}DELETE\s+{_TOP}(?!FROM\b)(?:ONLY\s+)?{_IDENT}{_END}",
     _FLAGS,
 )
 _SHAPED_UPDATE_RE = re.compile(rf"\b{_UPDATE}", _FLAGS)
@@ -112,7 +172,6 @@ _PROSE_KEYS = {
     "note", "notes", "comment", "prompt", "summary", "html",
 }
 _MESSAGING_TOOLS = {"send_email", "send_message", "send_slack", "post_message"}
-_MAX_DEPTH = 32
 _MAX_TOKENIZED_CHARS = 256_000
 _MAX_PARSED_CHARS = 100_000
 
@@ -131,35 +190,73 @@ class Rule:
     reason: str
 
 
-def _iter_fields(value: object, path: tuple[str, ...] = (), depth: int = 0, seen=None):
-    """Yield ``(key_path, text)`` for every string reachable from *value*."""
-    if isinstance(value, str):
-        yield path, value
-        return
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        yield path, bytes(value).decode("utf-8", "ignore")
-        return
-    if value is None or isinstance(value, (bool, int, float)):
-        return
-    seen = set() if seen is None else seen
-    if depth >= _MAX_DEPTH or id(value) in seen:
-        return
-    seen.add(id(value))
-    if isinstance(value, dict):
-        for k, v in value.items():
-            if isinstance(k, str):
-                yield path, k
-            yield from _iter_fields(v, (*path, str(k).lower()), depth + 1, seen)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for v in value:
-            yield from _iter_fields(v, path, depth + 1, seen)
-    else:
+def _decoded(data: bytes) -> list[str]:
+    """Every reading of *data* a database driver might use: UTF-8, and
+    UTF-16 when the bytes look like it (NULs between characters, or a BOM),
+    as SQL Server drivers send."""
+    texts = [data.decode("utf-8", "ignore")]
+    if b"\x00" in data or data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        for codec in ("utf-16-le", "utf-16-be"):
+            text = data.decode(codec, "ignore").lstrip("\ufeff")
+            texts.append(text)
+    return texts
+
+
+# Keys whose presence anywhere above a value changes how it is read.
+_PATH_MARKS = _SQL_KEYS | {"query"}
+
+
+def _child_path(path: tuple[str, ...], key: str) -> tuple[str, ...]:
+    """The path of a value under *key*: the marking keys above it, once each,
+    then its own key. Equivalent for every check made on paths, and bounded
+    in size however deep the value sits."""
+    marks = tuple(k for k in path[:-1] if k in _PATH_MARKS)
+    if path and path[-1] in _PATH_MARKS and path[-1] not in marks:
+        marks = (*marks, path[-1])
+    return (*marks, key)
+
+
+def _iter_fields(value: object, path: tuple[str, ...] = ()):
+    """Yield ``(key_path, text)`` for every string reachable from *value*.
+
+    Walks with an explicit stack, so no nesting depth hides a value: what the
+    tool receives is what gets checked. Each container is visited once.
+    """
+    seen: set[int] = set()
+    stack: list[tuple[object, tuple[str, ...]]] = [(value, path)]
+    while stack:
+        item, item_path = stack.pop()
+        if isinstance(item, str):
+            yield item_path, item
+            continue
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            for text in _decoded(bytes(item)):
+                yield item_path, text
+            continue
+        if item is None or isinstance(item, (bool, int, float)):
+            continue
+        if isinstance(item, (dict, list, tuple, set, frozenset)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, dict):
+                children = []
+                for k, v in item.items():
+                    if isinstance(k, str):
+                        yield item_path, k
+                    children.append((v, _child_path(item_path, str(k).lower())))
+                stack.extend(reversed(children))
+            else:
+                stack.extend((v, item_path) for v in reversed(list(item)))
+            continue
         # Query objects (SQLAlchemy text(), ORM statements, ...) carry their
         # SQL in __str__, which is what the database eventually receives.
         try:
-            yield path, str(value)
+            text = str(item)
         except Exception:
-            return
+            text = None  # no string form: nothing a database could receive
+        if text is not None:
+            yield item_path, text
 
 
 def _iter_strings(value: object):
@@ -224,12 +321,28 @@ def _sanitize_sql(
     return "".join(out), True
 
 
+def _comment_variants(code: str) -> set[str]:
+    """*code* as it stands and with ``--`` and/or ``#`` line comments removed.
+
+    Every reading a database might take counts: removing a comment can join
+    a split statement, keeping it can keep a statement written after "--".
+    """
+    variants = {code}
+    if "--" in code:
+        variants.add(re.sub(r"--[^\n]*", " ", code))
+    if "#" in code:
+        variants |= {re.sub(r"#[^\n]*", " ", v) for v in variants}
+    return variants
+
+
 def _sql_variants(text: str) -> set[str]:
     """Every reading of *text* a real database might execute."""
     if len(text) > _MAX_TOKENIZED_CHARS:
-        # Too large to tokenize on every call: scan the text as it stands. This
-        # can only over-report (keywords inside literals still count).
-        return {re.sub(r"/\*!?\d*|\*/", " ", text)}
+        # Too large to tokenize on every call: scan the text as it stands, and
+        # again with each kind of line comment removed, since a comment can
+        # split a statement ("DROP--x\nTABLE"). This can only over-report
+        # (keywords inside literals still count).
+        return _comment_variants(re.sub(r"/\*M?!?\d*|\*/", " ", text, flags=re.IGNORECASE))
     variants: set[str] = set()
     needs_literals = bool(_DYNAMIC_RE.search(text))
     # Only try readings the text can actually differ under.
@@ -257,7 +370,7 @@ def _classify_statement(stmt: str) -> set[str]:
         labels.add(DESTRUCTIVE)
     if _DELETE_RE.search(stmt):
         labels.add(DESTRUCTIVE)
-    has_real_where = _WHERE_RE.search(stmt) and not _TAUTOLOGY_RE.search(stmt)
+    has_real_where = _WHERE_RE.search(stmt) and not _matches_every_row(stmt)
     if _UPDATE_RE.search(stmt) and not has_real_where:
         labels.add(UPDATE_NO_WHERE)
     if _RISKY_RE.search(stmt):
@@ -282,6 +395,30 @@ def _ast_labels(text: str) -> set[str]:
     except Exception:
         return set()
 
+    def non_positive(node) -> bool:
+        negative = isinstance(node, exp.Neg)
+        if negative:
+            node = node.this
+        if not isinstance(node, exp.Literal) or node.is_string:
+            return False
+        try:
+            return negative or float(node.this) <= 0
+        except ValueError:
+            return False
+
+    def broad(cond) -> bool:
+        """See _BROAD_FILTER_RE."""
+        if isinstance(cond, exp.Not) and isinstance(cond.this, exp.Is):
+            inner = cond.this
+            return isinstance(inner.this, exp.Column) and isinstance(
+                inner.expression, exp.Null
+            )
+        if isinstance(cond, (exp.GT, exp.GTE)):
+            return isinstance(cond.left, exp.Column) and non_positive(cond.right)
+        if isinstance(cond, (exp.LT, exp.LTE)):
+            return non_positive(cond.left) and isinstance(cond.right, exp.Column)
+        return False
+
     def matches_all(where) -> bool:
         if where is None:
             return True
@@ -294,10 +431,26 @@ def _ast_labels(text: str) -> set[str]:
             )
         if isinstance(cond, exp.Boolean):
             return bool(cond.this)
+        if broad(cond):
+            return True
         if isinstance(cond, exp.Literal):
             return cond.this not in ("0", "")
-        if isinstance(cond, (exp.EQ, exp.GTE, exp.LTE)):
-            return cond.left.sql() == cond.right.sql()
+        if isinstance(cond, (exp.EQ, exp.GTE, exp.LTE)) and (
+            cond.left.sql() == cond.right.sql()
+        ):
+            return True
+        ops = {exp.EQ: "=", exp.NEQ: "<>", exp.LT: "<", exp.GT: ">",
+               exp.LTE: "<=", exp.GTE: ">="}
+        op = ops.get(type(cond))
+        if op and all(isinstance(side, exp.Literal) for side in (cond.left, cond.right)):
+            sides = [
+                f"'{side.this}'" if side.is_string else side.this
+                for side in (cond.left, cond.right)
+            ]
+            try:
+                return _always_true(sides[0], op, sides[1])
+            except ValueError:
+                return True
         return False
 
     alter = getattr(exp, "Alter", None) or getattr(exp, "AlterTable", None)
@@ -340,20 +493,35 @@ _STATEMENT_END_RE = re.compile(r"[;'\"`)]")
 def _classify_unknown(text: str) -> frozenset[str]:
     """Classify a field of unknown type: only statement-shaped text counts."""
     labels: set[str] = set()
-    code = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
-    if (
-        _SHAPED_DROP_RE.search(code)
-        or _SHAPED_TRUNCATE_RE.search(code)
-        or _SHAPED_DELETE_RE.search(code)
-    ):
-        labels.add(DESTRUCTIVE)
+    # MySQL runs the body of /*! ... */ and /*M! ... */; other block comments
+    # are dropped.
+    unwrapped = re.sub(
+        r"/\*M?!\d*(.*?)\*/", r" \1 ", text, flags=re.DOTALL | re.IGNORECASE
+    )
+    code = re.sub(r"/\*.*?\*/", " ", unwrapped, flags=re.DOTALL)
+    for variant in _comment_variants(code):
+        if (
+            _SHAPED_DROP_RE.search(variant)
+            or _SHAPED_TRUNCATE_RE.search(variant)
+            or _SHAPED_DELETE_RE.search(variant)
+            or _SHAPED_DELETE_BARE_RE.search(variant)
+        ):
+            labels.add(DESTRUCTIVE)
+            break
     # Each statement ends at the next UPDATE at the latest, so the total work
     # stays linear however many there are.
     starts = [m.start() for m in _SHAPED_UPDATE_RE.finditer(code)]
     for start, limit in zip(starts, [*starts[1:], len(code)], strict=False):
         end = _STATEMENT_END_RE.search(code, start, limit)
         stmt = code[start:end.start() if end else limit]
-        if not _WHERE_RE.search(stmt) or _TAUTOLOGY_RE.search(stmt):
+        if not _WHERE_RE.search(stmt) or _matches_every_row(stmt):
+            labels.add(UPDATE_NO_WHERE)
+            break
+        # The statement above stops at the first quote, so a tautology made of
+        # strings ("WHERE 'a' = 'a'", "OR 'x' <> 'y'") is read up to the ';'.
+        semi = code.find(";", start, limit)
+        window = code[start:semi if semi != -1 else limit]
+        if len(window) > len(stmt) and _matches_every_row(window):
             labels.add(UPDATE_NO_WHERE)
             break
     return frozenset(labels)
@@ -394,23 +562,51 @@ def _check_risky_sql(action: Action) -> bool:
     return RISKY in _sql_labels(action)
 
 
-def _iter_ints(value: object, keys: set[str], depth: int = 0, seen=None):
-    """Yield ints stored under any of *keys*, recursing through containers."""
-    if not isinstance(value, (dict, list, tuple, set, frozenset)):
-        return
-    seen = set() if seen is None else seen
-    if depth >= _MAX_DEPTH or id(value) in seen:
-        return
-    seen.add(id(value))
-    if isinstance(value, dict):
-        for k, v in value.items():
-            if k in keys and isinstance(v, bool) is False and isinstance(v, int):
-                yield v
-            else:
-                yield from _iter_ints(v, keys, depth + 1, seen)
+def _as_size(value: object) -> float | None:
+    """A count given as an int, a float or numeric text ("500")."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
     else:
-        for v in value:
-            yield from _iter_ints(v, keys, depth + 1, seen)
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _iter_sizes(value: object, count_keys: set[str], list_keys: set[str]):
+    """Yield the sizes a call asks for, at any depth: numbers under
+    *count_keys*, and the length of collections under *list_keys*."""
+    seen: set[int] = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if not isinstance(item, (dict, list, tuple, set, frozenset)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            for k, v in item.items():
+                if k in count_keys:
+                    size = _as_size(v)
+                    if size is not None:
+                        yield size
+                        continue
+                if k in list_keys and isinstance(v, (list, tuple, set, frozenset)):
+                    yield len(v)
+                stack.append(v)
+        else:
+            stack.extend(item)
+
+
+# Keys whose list holds the items an operation acts on, one by one.
+_BULK_LIST_KEYS = {
+    "ids", "items", "records", "rows", "recipients", "targets", "users",
+    "files", "paths", "emails", "accounts", "keys", "documents", "messages_to_send",
+}
 
 
 def _check_file_delete(action: Action) -> bool:
@@ -422,7 +618,9 @@ def _check_send_message(action: Action) -> bool:
 
 
 def _check_bulk_operation(action: Action) -> bool:
-    return any(n > 100 for n in _iter_ints(action.args, {"count", "limit"}))
+    return any(
+        n > 100 for n in _iter_sizes(action.args, {"count", "limit"}, _BULK_LIST_KEYS)
+    )
 
 
 DEFAULT_RULES: list[Rule] = [

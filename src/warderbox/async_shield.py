@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from warderbox.action import Action, ActionResult, RiskLevel
+from warderbox.budget import check_amount
 from warderbox.chaos import FaultType
 from warderbox.guards import CallContext
 from warderbox.retry import RetryPolicy
@@ -48,6 +49,8 @@ class AsyncWarderBox(WarderBox):
         reversible: bool | None = None,
         actual_cost: Callable[[Any], float] | None = None,
     ) -> Callable:
+
+        check_amount(cost)
 
         def decorator(func: Callable) -> Callable:
             tool_name = func.__name__
@@ -139,6 +142,9 @@ class AsyncWarderBox(WarderBox):
     async def _async_run(
         self, ctx: CallContext, func: Callable, retry_policy: RetryPolicy | None
     ) -> ActionResult:
+        changed = self._args_changed(ctx)
+        if changed is not None:
+            return changed
         self._begin_execution(ctx)
         try:
             try:

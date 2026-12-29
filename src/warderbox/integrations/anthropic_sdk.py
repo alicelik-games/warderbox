@@ -87,10 +87,8 @@ class AnthropicShieldMiddleware:
 
         executor = self._executors.get(tool_name)
         if executor is None:
-            return ActionResult(
-                action=action,
-                blocked=True,
-                block_reason=f"No executor registered for tool '{tool_name}'",
+            return self._shield.record_blocked(
+                action, f"No executor registered for tool '{tool_name}'"
             )
 
         return self._shield.execute(

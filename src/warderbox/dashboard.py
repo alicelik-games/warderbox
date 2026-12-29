@@ -20,6 +20,7 @@ Usage:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -519,12 +520,55 @@ setInterval(refresh, 3000);
 </html>"""
 
 
+_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
+)
+
+
+def _host_name(header: str | None) -> str | None:
+    """The hostname in a Host header, lowercased, without the port."""
+    if not header:
+        return None
+    header = header.strip().lower()
+    if header.startswith("["):
+        end = header.find("]")
+        return header[1:end] if end > 0 else None
+    return header.rsplit(":", 1)[0] if header.count(":") == 1 else header
+
+
+def _local_host_allowed(header: str | None, extra: frozenset[str]) -> bool:
+    """Only names that cannot be rebound to this machine by someone else.
+
+    A web page can make the browser send its own hostname here by pointing
+    that name's DNS at 127.0.0.1 (DNS rebinding); the browser then treats the
+    dashboard as part of that site. IP literals and localhost cannot be
+    re-pointed by another site, so only those, and names the operator listed
+    in ``allowed_hosts``, are served.
+    """
+    name = _host_name(header)
+    if not name:
+        return False
+    if name == "localhost" or name in extra:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
 class _DashboardHandler(BaseHTTPRequestHandler):
     shield: WarderBox
     router: ModelRouter | None
     anomaly_detector: AnomalyDetector | None
+    allowed_hosts: frozenset[str] = frozenset()
 
     def do_GET(self):
+        if not _local_host_allowed(self.headers.get("Host"), self.allowed_hosts):
+            self._respond(403, "text/plain", "Forbidden: unexpected Host header")
+            return
         try:
             self._route()
         except Exception as e:
@@ -612,6 +656,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         # Same-origin only: the dashboard serves local audit data, so we do
         # not advertise CORS access to arbitrary web origins.
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
 
@@ -627,6 +675,7 @@ def start_dashboard(
     background: bool = True,
     router: ModelRouter | None = None,
     anomaly_detector: AnomalyDetector | None = None,
+    allowed_hosts: list[str] | None = None,
 ) -> ThreadingHTTPServer:
     """Start the WarderBox web dashboard.
 
@@ -638,6 +687,10 @@ def start_dashboard(
         background: Run in a background thread (default True).
         router: Optional ModelRouter for routing stats tab.
         anomaly_detector: Optional AnomalyDetector for alerts tab.
+        allowed_hosts: Extra hostnames to serve, besides localhost and IP
+            addresses. Requests with any other Host header get 403, which
+            stops other web pages from reading the dashboard through DNS
+            rebinding.
 
     Returns:
         The HTTPServer instance (call .shutdown() to stop).
@@ -646,6 +699,7 @@ def start_dashboard(
         "shield": shield,
         "router": router,
         "anomaly_detector": anomaly_detector,
+        "allowed_hosts": frozenset(h.strip().lower() for h in allowed_hosts or ()),
     })
     server = ThreadingHTTPServer((host, port), handler)
 

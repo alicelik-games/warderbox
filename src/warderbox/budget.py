@@ -6,6 +6,7 @@ with actual provider charges.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -15,6 +16,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from warderbox.state import StateBackend, StateBackendError
+
+
+def check_amount(value: Any, what: str = "cost") -> float:
+    """*value* as a float, if it is a finite amount of at least zero.
+
+    NaN never compares greater than a limit and a negative amount lowers the
+    total, so either one would switch the budget off; both are refused.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{what} must be a number, not {type(value).__name__}")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{what} must be a finite number >= 0, got {value!r}")
+    return float(value)
 
 
 @dataclass
@@ -64,6 +78,8 @@ class BudgetTracker:
         # next reservation so real spend is never silently forgotten.
         self._pending: list[tuple[str | None, float]] = []
         self.on_backend_error: Callable[[Exception], None] | None = None
+        if budget is not None:
+            check_amount(budget, "budget")
         self._budget = budget
         self._warn_at = warn_at
         # Bounded history of cost entries; `spent` is tracked separately so
@@ -162,8 +178,10 @@ class BudgetTracker:
     def reserve(self, action_id: str, tool_name: str, estimated_cost: float) -> Reservation | None:
         """Reserve budget before execution. Returns None if insufficient budget.
 
-        Raises StateBackendError if a shared backend cannot be reached.
+        Raises StateBackendError if a shared backend cannot be reached, and
+        ValueError for a cost that is not a finite amount >= 0.
         """
+        check_amount(estimated_cost)
         res = Reservation(
             # Unique per attempt: callers may reuse an action id.
             reservation_id=f"res_{action_id}_{uuid.uuid4().hex[:8]}",
@@ -192,6 +210,8 @@ class BudgetTracker:
 
     def commit(self, reservation_id: str, actual_cost: float | None = None) -> CostEntry:
         """Commit a reservation as a real cost entry. Uses actual_cost if provided."""
+        if actual_cost is not None:
+            check_amount(actual_cost, "actual_cost")
         with self._lock:
             res = self._reservations.pop(reservation_id, None)
             if res is None:
@@ -234,6 +254,7 @@ class BudgetTracker:
 
     def reconcile(self, action_id: str, actual_cost: float) -> CostEntry | None:
         """Update a recorded entry with actual provider charges after the fact."""
+        check_amount(actual_cost, "actual_cost")
         with self._lock:
             for entry in reversed(self._entries):
                 if entry.action_id == action_id and not entry.reconciled:
@@ -253,6 +274,7 @@ class BudgetTracker:
 
     def record(self, action_id: str, tool_name: str, cost: float) -> CostEntry:
         """Record a cost entry directly (backwards-compatible)."""
+        check_amount(cost)
         entry = CostEntry(
             action_id=action_id,
             tool_name=tool_name,

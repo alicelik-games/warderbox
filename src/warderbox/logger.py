@@ -32,6 +32,10 @@ the entry's hash. The approver name is whatever the code calling
 recorded and not changed since, not who that person is. It is stored as given
 (not masked), so pass an identifier you are allowed to keep; the reason is
 masked like other text.
+
+A shield that belongs to an agent (``AgentPool`` or ``agent_name=``) records
+that agent's name on every entry (``agent``), also covered by the hash, so one
+log shared by several agents still shows which agent did what.
 """
 
 from __future__ import annotations
@@ -70,6 +74,7 @@ CREATE TABLE IF NOT EXISTS actions (
     seq INTEGER,
     policy_hash TEXT,
     approval TEXT,
+    agent TEXT,
     timestamp REAL NOT NULL
 )
 """,
@@ -97,6 +102,7 @@ _ADDED_COLUMNS = {
     "seq": "INTEGER",
     "policy_hash": "TEXT",
     "approval": "TEXT",
+    "agent": "TEXT",
 }
 
 _KEYED_PREFIX = "hmac:"
@@ -130,6 +136,8 @@ def _row_payload(data: dict[str, Any], prev_hash: str | None) -> dict[str, Any]:
         payload["policy_hash"] = data["policy_hash"]
     if data.get("approval") is not None:
         payload["approval"] = data["approval"]
+    if data.get("agent") is not None:
+        payload["agent"] = data["agent"]
     return payload
 
 
@@ -292,6 +300,18 @@ class ActionLogger:
         except ValueError:
             return None, rows.get("mac")
 
+    def _legacy_rows(self) -> int:
+        """Rows written before the hash chain existed.
+
+        They were all stored before the first hashed row, so an unhashed row
+        stored after one cannot be part of that history.
+        """
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM actions WHERE entry_hash IS NULL AND rowid < "
+            "COALESCE((SELECT MIN(rowid) FROM actions WHERE entry_hash IS NOT NULL), "
+            "9223372036854775807)"
+        ).fetchone()[0]
+
     def _chained_rows(self) -> tuple[int, str | None, bool]:
         count, last, keyed = 0, None, False
         for row in self._conn.execute(
@@ -322,9 +342,33 @@ class ActionLogger:
                 # Chain state only disappears from a keyed log by tampering.
                 # For unkeyed rows this is ordinary migration from old versions.
                 "tampered": keyed,
+                # Unhashed rows accepted from now on: only these.
+                "legacy": self._legacy_rows(),
             }
             self._save_chain(chain)
             return chain
+        if "legacy" not in chain:
+            # Chain state from before this count was kept: record it now.
+            signed = (
+                self._key is not None
+                and mac is not None
+                and hmac.compare_digest(mac, self._mac(chain))
+            )
+            chain["legacy"] = self._legacy_rows()
+            if not self._key and mac is None:
+                self._save_chain(chain)
+            elif self._key and mac is None:
+                # Unkeyed log opened with a key: store the count, but do not
+                # sign the state, which would turn the log into a keyed one.
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO audit_meta (key, value) VALUES ('chain', ?)",
+                    (json.dumps(chain, sort_keys=True),),
+                )
+            elif signed:
+                self._save_chain(chain)
+                mac = self._mac(chain)
+            # Otherwise (a keyed log read without its key, or a bad signature)
+            # nothing is stored; verification fails for those anyway.
         if self._key:
             if mac is None:
                 # Unkeyed until now. An empty log can start keyed immediately;
@@ -363,7 +407,11 @@ class ActionLogger:
         with self._lock:
             chain, _mac = self._read_meta()
         chain = chain or {"count": 0, "head": None}
-        return {"count": chain["count"], "head": chain["head"]}
+        return {
+            "count": chain["count"],
+            "head": chain["head"],
+            "legacy": chain.get("legacy", 0),
+        }
 
     def _digest(self, payload: dict[str, Any], keyed: bool) -> str:
         if keyed:
@@ -465,7 +513,7 @@ class ActionLogger:
                 entry_hash = self._digest(
                     _row_payload(
                         {**entry, "seq": seq, "policy_hash": p_hash,
-                         "approval": approval_json},
+                         "approval": approval_json, "agent": result.agent},
                         prev_hash,
                     ),
                     keyed=self._key is not None,
@@ -488,8 +536,8 @@ class ActionLogger:
                 # detects it.
                 self._conn.execute(
                     """INSERT INTO actions
-                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, policy_hash, approval, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (id, tool_name, args, risk, cost, blocked, block_reason, error, output, snapshot_id, fallback_tool, reversible, prev_hash, entry_hash, seq, policy_hash, approval, agent, timestamp)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         entry["id"],
                         entry["tool_name"],
@@ -508,6 +556,7 @@ class ActionLogger:
                         seq,
                         p_hash,
                         approval_json,
+                        result.agent,
                         entry["timestamp"],
                     ),
                 )
@@ -526,9 +575,14 @@ class ActionLogger:
         tool_name: str | None = None,
         blocked_only: bool = False,
         limit: int = 100,
+        agent: str | None = None,
     ) -> list[dict]:
         conditions = []
         params: list[Any] = []
+
+        if agent:
+            conditions.append("agent = ?")
+            params.append(agent)
 
         if tool_name:
             conditions.append("tool_name = ?")
@@ -619,14 +673,18 @@ class ActionLogger:
                 return "chain state signature is invalid", 0
 
         position = 0
+        unhashed = 0
         prev_hash = None
         anchored = False
+        allowed_unhashed = chain.get("legacy", 0) if chain is not None else 0
         for row in rows:
             data = dict(row)
             entry_hash = data["entry_hash"]
             if entry_hash is None:
-                # Only rows from before the hash chain existed may be unhashed.
-                if position or data["seq"] is not None:
+                # Only rows from before the hash chain existed may be unhashed,
+                # and only as many as the log recorded when the chain started.
+                unhashed += 1
+                if position or data["seq"] is not None or unhashed > allowed_unhashed:
                     return f"entry '{data['id']}' has no hash", position
                 continue
             position += 1
@@ -658,6 +716,17 @@ class ActionLogger:
 
         if chain is None:
             return "chain state is missing", position
+        if unhashed != allowed_unhashed:
+            return (
+                f"log recorded {allowed_unhashed} entries from before the hash "
+                f"chain, found {unhashed}"
+            ), position
+        if (
+            expected_head
+            and "legacy" in expected_head
+            and expected_head["legacy"] != unhashed
+        ):
+            return "anchored count of entries from before the hash chain does not match", position
         if chain.get("tampered"):
             return "chain state was found damaged earlier", position
         if chain["count"] != position:

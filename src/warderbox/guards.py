@@ -68,6 +68,8 @@ class CallContext:
     inflight: Any = None  # a retry resumes a timed-out attempt through this
     policy_hash: str | None = None  # the policy deciding this call
     approval: dict | None = None  # the human-approval decision, when asked
+    # Digest of the arguments as the guards saw them; see _seal_args.
+    args_seal: str | None = None
 
     @property
     def is_fallback(self) -> bool:

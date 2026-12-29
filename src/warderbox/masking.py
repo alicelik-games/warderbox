@@ -102,6 +102,39 @@ def _mask_card(match: re.Match) -> str:
     return f"****-****-****-{digits[-4:]}"
 
 
+# A secret's name, possibly inside a longer identifier: db_password,
+# aws_secret_access_key, x-api-key, PGPASSWORD, AccountKey. The name must end
+# where the identifier part ends, so max_tokens or passed are not names.
+_SECRET_NAME = (
+    r"(?:password|passwd|pwd|pass|passphrase|secret|token|api[_-]?key|"
+    r"access[_-]?token|client[_-]?secret|auth[_-]?token|private[_-]?key|"
+    r"account[_-]?key|shared[_-]?access[_-]?key|credentials?)"
+)
+_ASSIGNMENT_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"(?:[A-Za-z0-9]{1,40}[_-]){0,6}"  # db_, aws_secret_, x-
+    r"(?-i:[A-Z][A-Z0-9]{0,20})?"  # PG in PGPASSWORD (upper case only)
+    rf"{_SECRET_NAME}"
+    r"(?:[_-][A-Za-z0-9]{1,40}){0,6}"  # _access_key
+    r")(?![A-Za-z0-9])"
+    r"(\\?['\"]?\s*[=:]\s*)"  # = or : , after a closing quote in JSON
+    r"(\"(?:[^\"\\]|\\.)*+\"|\\\"(?:(?!\\\").)*+\\\"|'[^']*+'|(?!\[)[^\s'\",;&\\]++)",
+    re.IGNORECASE,
+)
+
+
+def _mask_assignment(match: re.Match) -> str:
+    """Replace the value, keeping its quotes so JSON stays JSON."""
+    value = match.group(3)
+    if value.startswith('\\"'):
+        masked = '\\"[REDACTED]\\"'
+    elif value[0] in "\"'":
+        masked = f"{value[0]}[REDACTED]{value[0]}"
+    else:
+        masked = "[REDACTED]"
+    return match.group(1) + match.group(2) + masked
+
+
 def _mask_phone(match: re.Match) -> str:
     raw = match.group(0)
     digits = re.sub(r"\D", "", raw)
@@ -205,11 +238,8 @@ DEFAULT_PATTERNS: list[MaskPattern] = [
     ),
     MaskPattern(
         name="password_assignment",
-        pattern=re.compile(
-            r"\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|auth[_-]?token)"
-            r"(\s*[=:]\s*)['\"]?(?!\[)[^\s'\",;&]++", re.IGNORECASE
-        ),
-        replacement=r"\1\2[REDACTED]",
+        pattern=_ASSIGNMENT_RE,
+        mask_fn=_mask_assignment,
     ),
     MaskPattern(
         name="api_key_generic",

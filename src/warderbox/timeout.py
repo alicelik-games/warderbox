@@ -10,7 +10,9 @@ Two modes, chosen with ``TimeoutPolicy(isolation=...)``:
 
 ``"process"``
     The tool runs in a forked child that is terminated at the deadline, so the
-    work really stops. The trade-offs are inherent to process isolation: only
+    work really stops. The child leads its own process group, and the whole
+    group is stopped, so subprocesses the tool started stop with it (a program
+    that moves itself to a new session, as daemons do, escapes this). The trade-offs are inherent to process isolation: only
     available where ``fork`` exists (not Windows), the return value and any
     exception must be picklable, and anything the tool mutates in memory
     (globals, closures, connections opened by the parent) stays in the child.
@@ -25,7 +27,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import multiprocessing
+import os
+import signal
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -34,6 +39,16 @@ from typing import Any
 
 class TimeoutError(Exception):
     """Raised when a tool call exceeds its allowed execution time."""
+
+
+def _check_seconds(value: Any, what: str) -> float:
+    """A deadline must be a finite number of seconds above zero: 0 used to
+    mean "the default" and NaN or a negative value means no real deadline."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{what} must be a number of seconds, not {type(value).__name__}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{what} must be a finite number of seconds > 0, got {value!r}")
+    return float(value)
 
 
 @dataclass
@@ -52,6 +67,9 @@ class TimeoutPolicy:
             )
         if self.isolation == "process" or self.process_tools:
             _fork_context()
+        _check_seconds(self.default_seconds, "default_seconds")
+        for name, seconds in self.tool_timeouts.items():
+            _check_seconds(seconds, f"tool_timeouts[{name!r}]")
 
     def get_timeout(self, tool_name: str) -> float:
         return self.tool_timeouts.get(tool_name, self.default_seconds)
@@ -71,6 +89,12 @@ def _fork_context() -> Any:
 
 
 def _child_main(conn: Any, func: Callable, args: tuple, kwargs: dict) -> None:
+    try:
+        # Lead a new process group: at the deadline the parent stops the whole
+        # group, so subprocesses the tool started cannot carry the work on.
+        os.setsid()
+    except OSError:
+        pass
     try:
         value = func(*args, **kwargs)
         if inspect.isawaitable(value):
@@ -156,7 +180,10 @@ class TimeoutExecutor:
         kept there, and the next call with it resumes waiting for that attempt.
         """
         kwargs = kwargs or {}
-        timeout = timeout_override or self._policy.get_timeout(tool_name)
+        timeout = (
+            self._policy.get_timeout(tool_name) if timeout_override is None
+            else _check_seconds(timeout_override, "timeout_override")
+        )
         with self._count_lock:
             self._total_count += 1
 
@@ -195,6 +222,26 @@ class TimeoutExecutor:
 
         return attempt.result[0] if attempt.result else None
 
+    @staticmethod
+    def _stop(proc: Any) -> None:
+        """Stop the child and every process in its group: TERM, then KILL."""
+        def signal_group(sig: int) -> bool:
+            try:
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, sig)
+                    return True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            return False
+
+        if not signal_group(signal.SIGTERM):
+            proc.terminate()
+        proc.join(1.0)
+        # Members of the group may outlive the child: always finish with KILL.
+        if not signal_group(signal.SIGKILL) and proc.is_alive():
+            proc.kill()
+        proc.join(1.0)
+
     def _execute_in_process(
         self, tool_name: str, func: Callable, args: tuple, kwargs: dict, timeout: float
     ) -> Any:
@@ -207,11 +254,7 @@ class TimeoutExecutor:
         sender.close()
         try:
             if not receiver.poll(timeout):
-                proc.terminate()
-                proc.join(1.0)
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(1.0)
+                self._stop(proc)
                 with self._count_lock:
                     self._timed_out_count += 1
                     self._killed_count += 1
@@ -230,8 +273,7 @@ class TimeoutExecutor:
             proc.join(1.0)
         except BaseException:
             if proc.is_alive():
-                proc.terminate()
-                proc.join(1.0)
+                self._stop(proc)
             raise
         finally:
             receiver.close()

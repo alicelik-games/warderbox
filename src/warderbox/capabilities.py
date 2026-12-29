@@ -29,6 +29,50 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
+
+
+def _in_range(value: int, start: int, end: int, end_inclusive: bool) -> bool:
+    inside_end = value <= end if end_inclusive else value < end
+    if start <= end:
+        return start <= value and inside_end
+    return value >= start or inside_end  # wraps past midnight / Sunday
+
+
+def _check_schedule_spec(schedule: Any) -> None:
+    """Refuse a schedule that would not mean what it seems to."""
+    if not isinstance(schedule, dict):
+        raise TypeError("schedule must be a dict with 'hours' and/or 'days'")
+    unknown = set(schedule) - {"hours", "days"}
+    if unknown:
+        raise ValueError(f"schedule: unknown key(s) {sorted(unknown)} (use 'hours', 'days')")
+    for key, low, high in (("hours", 0, 24), ("days", 0, 6)):
+        if key not in schedule:
+            continue
+        value = schedule[key]
+        if (
+            not isinstance(value, (tuple, list)) or len(value) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            or not all(low <= v <= high for v in value)
+        ):
+            raise ValueError(
+                f"schedule['{key}'] must be two whole numbers from {low} to {high}, "
+                f"got {value!r}"
+            )
+        if key == "hours" and value[0] == value[1]:
+            raise ValueError("schedule['hours'] start and end are equal: no hour would be allowed")
+
+
+def _searchable(args: Any) -> str:
+    """The text a term is looked for in, lowercased: the arguments' repr plus
+    every string in them at any depth, including what objects such as
+    SQLAlchemy text() put in ``str()`` (which is what a database receives)
+    and decoded bytes. repr alone shows an object's class, not its SQL."""
+    from warderbox.rules import _iter_fields
+
+    parts = [repr(args)]
+    parts.extend(text for _path, text in _iter_fields(args))
+    return "\n".join(parts).lower()
 
 
 @dataclass
@@ -48,6 +92,8 @@ class AgentCapability:
     schedule: dict | None = None
     _total_calls: int = 0
     _denied_calls: int = 0
+    # The allow list only holds tools named by add_constraint(), not a grant.
+    _from_constraints: bool = False
 
 
 class CapabilityManager:
@@ -69,9 +115,11 @@ class CapabilityManager:
 
         if allow is not None:
             cap.allow = set(allow)
+            cap._from_constraints = False
         if deny:
             cap.deny = set(deny)
         if schedule is not None:
+            _check_schedule_spec(schedule)
             cap.schedule = schedule
 
         self._agents[agent_name] = cap
@@ -97,8 +145,16 @@ class CapabilityManager:
         max_cost: float | None = None,
         max_calls_per_hour: int | None = None,
     ) -> None:
-        if agent_name not in self._agents:
-            self._agents[agent_name] = AgentCapability()
+        cap = self._agents.get(agent_name)
+        if cap is None:
+            # Under fail_closed, constraining a tool for an agent that has no
+            # grant yet makes that one tool usable within the constraint, and
+            # nothing else. grant() later replaces the list as usual.
+            cap = AgentCapability(allow=set() if self._fail_closed else None)
+            cap._from_constraints = self._fail_closed
+            self._agents[agent_name] = cap
+        if cap._from_constraints and cap.allow is not None:
+            cap.allow.add(tool_name)
 
         constraint = ToolConstraint(
             args_deny=args_deny or [],
@@ -111,13 +167,16 @@ class CapabilityManager:
     def _check_schedule(self, schedule: dict) -> tuple[bool, str | None]:
         now = datetime.now()
         if "hours" in schedule:
+            # Start inclusive, end exclusive: (9, 17) is 09:00 to 16:59, as
+            # the message says. (22, 6) runs overnight.
             start_h, end_h = schedule["hours"]
-            if not (start_h <= now.hour <= end_h):
+            if not _in_range(now.hour, start_h, end_h, end_inclusive=False):
                 return False, f"Tool only available {start_h}:00-{end_h}:00"
 
         if "days" in schedule:
+            # Both ends inclusive, 0 = Monday: (0, 4) is Monday to Friday.
             start_d, end_d = schedule["days"]
-            if not (start_d <= now.weekday() <= end_d):
+            if not _in_range(now.weekday(), start_d, end_d, end_inclusive=True):
                 return False, f"Tool only available weekdays {start_d}-{end_d}"
 
         return True, None
@@ -129,7 +188,8 @@ class CapabilityManager:
         args: dict | None = None,
         cost: float = 0.0,
     ) -> tuple[bool, str | None]:
-        if constraint.max_cost is not None and cost > constraint.max_cost:
+        # "not <=" so that a NaN cost does not slip under the limit.
+        if constraint.max_cost is not None and not cost <= constraint.max_cost:
             return False, f"Cost {cost} exceeds max {constraint.max_cost} for '{tool_name}'"
 
         if constraint.max_calls_per_hour is not None:
@@ -141,7 +201,7 @@ class CapabilityManager:
                 return False, f"Hourly call limit reached for '{tool_name}'"
 
         if args:
-            args_str = str(args).lower()
+            args_str = _searchable(args)
 
             for denied in constraint.args_deny:
                 if denied.lower() in args_str:

@@ -380,6 +380,18 @@ def _chaos(chaos: Any) -> dict[str, Any] | None:
     }
 
 
+def _idempotency(guard: Any) -> dict[str, Any] | None:
+    """Which tools are protected from running twice, and for how long."""
+    if guard is None:
+        return None
+    return {
+        "default_ttl": guard._default_ttl,
+        "protected": sorted(guard._protected_tools),
+        "ttls": dict(sorted(guard._tool_ttls.items())),
+        "backend": _qualname(type(guard.backend)),
+    }
+
+
 def _timeouts(timeout: Any) -> Any:
     if timeout is None:
         return None
@@ -427,6 +439,7 @@ def describe_policy(shield: Any) -> dict[str, Any]:
         "circuit_breaker": _section(_circuit_breaker, shield._circuit_breaker),
         "output_rules": _section(_output_rules, shield._output_validator),
         "fallbacks": _section(_fallbacks, shield._fallback),
+        "idempotency": _section(_idempotency, shield._idempotency),
         "timeouts": _section(_timeouts, shield._timeout),
         "chaos": _section(_chaos, shield._chaos),
         # Includes the shield's own class: a subclass can override decisions.

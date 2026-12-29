@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -229,6 +230,14 @@ class RedisBackend(IdempotencyBackend):
         return sum(1 for _ in self._r.scan_iter(f"{self._ns}:rec:*"))
 
 
+def _check_ttl(ttl: object) -> float:
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+        raise TypeError(f"ttl must be a number of seconds, not {type(ttl).__name__}")
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError(f"ttl must be a finite number of seconds > 0, got {ttl!r}")
+    return float(ttl)
+
+
 class IdempotencyGuard:
     """Detects and blocks duplicate tool calls.
 
@@ -257,8 +266,10 @@ class IdempotencyGuard:
         protected_tools: set[str] | None = None,
         backend: IdempotencyBackend | None = None,
     ) -> None:
-        self._default_ttl = default_ttl
+        self._default_ttl = _check_ttl(default_ttl)
         self._protected_tools: set[str] = protected_tools or set()
+        # Per-tool windows from add_protected_tool(ttl=...).
+        self._tool_ttls: dict[str, float] = {}
         self._backend = backend or MemoryBackend()
         self._duplicates_blocked = 0
         self._lock = threading.Lock()
@@ -268,10 +279,23 @@ class IdempotencyGuard:
         return self._backend
 
     def add_protected_tool(self, tool_name: str, ttl: float | None = None) -> None:
+        """Protect *tool_name*; its calls are remembered for *ttl* seconds
+        (the default TTL when None)."""
+        if ttl is not None:
+            ttl = _check_ttl(ttl)
         self._protected_tools.add(tool_name)
+        if ttl is None:
+            self._tool_ttls.pop(tool_name, None)
+        else:
+            self._tool_ttls[tool_name] = ttl
 
     def remove_protected_tool(self, tool_name: str) -> None:
         self._protected_tools.discard(tool_name)
+        self._tool_ttls.pop(tool_name, None)
+
+    def ttl_for(self, tool_name: str) -> float:
+        """How long a call to *tool_name* is remembered, in seconds."""
+        return self._tool_ttls.get(tool_name, self._default_ttl)
 
     def is_protected(self, tool_name: str) -> bool:
         return tool_name in self._protected_tools
@@ -337,7 +361,7 @@ class IdempotencyGuard:
             tool_name=tool_name,
             args_hash=args_hash,
             result=result,
-            ttl=ttl or self._default_ttl,
+            ttl=_check_ttl(ttl) if ttl is not None else self.ttl_for(tool_name),
         )
         self._backend.set(key, entry)
         return key
@@ -369,7 +393,7 @@ class IdempotencyGuard:
             tool_name=tool_name,
             args_hash=key,
             result=None,
-            ttl=self._default_ttl,
+            ttl=self.ttl_for(tool_name),
             in_flight=True,
         )
         if self._backend.set_if_absent(key, marker):
