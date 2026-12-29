@@ -338,4 +338,4 @@ def test_concurrent_timeout_and_idempotency():
 
 def test_version():
     from warderbox import __version__
-    assert __version__ == "0.3.9"
+    assert __version__ == "0.4.0"

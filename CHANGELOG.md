@@ -2,7 +2,14 @@
 
 All notable changes to WarderBox are documented here.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
+
+Fixes from an internal security review of every module, human approval
+decisions in the audit log, and opt-in approval for CRITICAL calls (1479 tests).
+Policy files are now checked strictly, and some limits now refuse values they
+used to accept quietly: read **Security** and **Changed** before upgrading. As with every
+release, the policy fingerprint changes, so pinned `approved_policy_hashes`
+need approving again.
 
 ### Added
 - **Approval decisions in the audit log** (`guards.py`, `logger.py`, `action.py`): when a human was asked to approve a call, its audit entry records the decision, approver, reason and seconds waited (`approval` column, `ActionResult.approval`). The record is part of the entry's hash, so `verify_audit()` detects a changed approver, a denial turned into an approval, or an erased record. History loaded with `load_history_from_db()` keeps it
@@ -59,6 +66,7 @@ Fixes from an internal review; each has a test that fails without it.
 - `ApprovalManager.history` holds the most recent decisions, not all of them
 - `UPDATE ... WHERE deleted_at IS NOT NULL` and similar lone conditions now go to HIGH (approval, if configured) even when they are real filters; add the narrowing condition with `AND`, or mark the tool's risk explicitly
 - `langchain-core` is in the `dev` extra so CI runs the LangChain tests. `pip install warderbox` still installs no dependencies
+- CI and the publish workflow use `actions/checkout` v7 and `actions/setup-python` v7 (Node.js 24); the Node.js 20 deprecation warning is gone
 
 ## [0.3.9] - 2026-12-22
 

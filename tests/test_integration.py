@@ -1661,7 +1661,7 @@ def test_99_end_to_end_scenario():
 def test_100_version_and_exports():
     """Verify all public exports are accessible."""
     import warderbox
-    assert warderbox.__version__ == "0.3.9"
+    assert warderbox.__version__ == "0.4.0"
 
     required = [
         "WarderBox", "AsyncWarderBox", "AgentPool", "AgentScorer",

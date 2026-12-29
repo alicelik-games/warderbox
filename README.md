@@ -899,7 +899,7 @@ the undone action's id, and the error if the restore failed) and emits the
 
 ## Stats
 
-- **37 modules**, 1058 tests
+- **37 modules**, 1479 tests
 - **Zero mandatory dependencies**
 - **5 framework integrations**
 - Works with Python 3.11+
